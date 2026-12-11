@@ -3,12 +3,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::i18n::UiLanguage;
 
-/// Default open-source Telegram Desktop test API credentials (same defaults used by
-/// telegramdesktop/tdesktop and AyuGramDesktop when custom credentials are not configured).
+/// Official open-source Telegram Desktop client API credentials (the same public
+/// desktop client identifier used by open-source Telegram Desktop / AyuGramDesktop builds).
 /// Can be overridden at compile time via `ONRUSTGRAM_API_ID` / `ONRUSTGRAM_API_HASH`
-/// or at runtime in Settings -> API Settings.
-pub const DEFAULT_OPEN_SOURCE_API_ID: i32 = 17349;
-pub const DEFAULT_OPEN_SOURCE_API_HASH: &str = "344583e45741c457fe1862106095a5eb";
+/// or at runtime in Login -> API Settings.
+pub const DEFAULT_OPEN_SOURCE_API_ID: i32 = 2040;
+pub const DEFAULT_OPEN_SOURCE_API_HASH: &str = "b18441a1ff607e10a989891a5462e627";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GhostSettings {
@@ -71,6 +71,13 @@ pub struct AppConfig {
     pub language: UiLanguage,
     pub default_scale: bool,
     pub scale_percent: u32,
+    pub notifications_enabled: bool,
+    pub notification_sounds: bool,
+    pub mute_archived: bool,
+    pub show_seconds_in_time: bool,
+    pub compact_bubbles: bool,
+    pub auto_download_photos: bool,
+    pub show_folder_tabs: bool,
 }
 
 impl Default for AppConfig {
@@ -85,6 +92,13 @@ impl Default for AppConfig {
             language: UiLanguage::English,
             default_scale: true,
             scale_percent: 100,
+            notifications_enabled: true,
+            notification_sounds: true,
+            mute_archived: true,
+            show_seconds_in_time: true,
+            compact_bubbles: false,
+            auto_download_photos: true,
+            show_folder_tabs: false,
         }
     }
 }
@@ -187,6 +201,7 @@ pub struct EditRevision {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StoredMessage {
     pub chat_id: i64,
     pub msg_id: i32,
@@ -194,12 +209,72 @@ pub struct StoredMessage {
     pub sender_id: Option<i64>,
     pub text: String,
     pub media_badge: Option<String>,
+    pub attachment_path: Option<String>,
+    pub attachment_name: Option<String>,
+    pub attachment_size: Option<u64>,
+    pub attachment_is_image: bool,
+    pub has_remote_media: bool,
     pub timestamp: i64,
     pub is_outgoing: bool,
     pub reply_to_msg_id: Option<i32>,
     pub is_deleted: bool,
     pub deleted_at: Option<i64>,
     pub edit_history: Vec<EditRevision>,
+}
+
+impl Default for StoredMessage {
+    fn default() -> Self {
+        Self {
+            chat_id: 0,
+            msg_id: 0,
+            sender_name: String::new(),
+            sender_id: None,
+            text: String::new(),
+            media_badge: None,
+            attachment_path: None,
+            attachment_name: None,
+            attachment_size: None,
+            attachment_is_image: false,
+            has_remote_media: false,
+            timestamp: 0,
+            is_outgoing: false,
+            reply_to_msg_id: None,
+            is_deleted: false,
+            deleted_at: None,
+            edit_history: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatFolderTab {
+    All,
+    Unread,
+    Direct,
+    Groups,
+    Channels,
+}
+
+pub fn format_file_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+pub fn is_image_path(path: &std::path::Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"
+    )
 }
 
 #[derive(Debug, Clone)]

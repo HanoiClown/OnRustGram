@@ -11,7 +11,7 @@ use grammers_client::media::Media;
 use grammers_client::message::{InputMessage, Message};
 use grammers_client::peer::{Dialog, Peer};
 use grammers_client::update::Update;
-use grammers_mtsender::{InvocationError, SenderPool, UpdatesConfiguration};
+use grammers_mtsender::{ConnectionParams, InvocationError, SenderPool, UpdatesConfiguration};
 use grammers_session::Session;
 use grammers_session::types::{
     ChannelKind, PeerAuth, PeerId, PeerInfo, PeerRef, UpdateState, UpdatesState,
@@ -22,7 +22,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::models::{
-    AuthStage, ChatKind, ChatSummary, ContactEntry, GhostSettings, StoredMessage,
+    AuthStage, ChatKind, ChatSummary, ContactEntry, GhostSettings, StoredMessage, is_image_path,
+    now_unix,
 };
 use crate::session::FileSession;
 use crate::storage::ArchiveStore;
@@ -53,6 +54,45 @@ pub enum BackendCommand {
         chat: ChatSummary,
         text: String,
         reply_to: Option<i32>,
+    },
+    SendFile {
+        chat: ChatSummary,
+        path: PathBuf,
+        caption: String,
+        reply_to: Option<i32>,
+        send_as_photo: bool,
+    },
+    DownloadMedia {
+        chat: ChatSummary,
+        msg_id: i32,
+        dest_dir: PathBuf,
+    },
+    EditMessage {
+        chat: ChatSummary,
+        msg_id: i32,
+        new_text: String,
+    },
+    DeleteMessage {
+        chat: ChatSummary,
+        msg_id: i32,
+    },
+    PinMessage {
+        chat: ChatSummary,
+        msg_id: i32,
+        text_preview: String,
+    },
+    CreateGroup {
+        title: String,
+        members: Vec<(i64, i64)>,
+    },
+    CreateChannel {
+        title: String,
+        about: String,
+    },
+    AddContact {
+        first_name: String,
+        last_name: String,
+        phone: String,
     },
     SetArchived {
         chat: ChatSummary,
@@ -88,10 +128,12 @@ pub enum BackendEvent {
 enum InternalEvent {
     QrAuthorized {
         conn_id: u64,
+        updates_rx: mpsc::Receiver<UpdatesLike>,
     },
     QrPasswordRequired {
         conn_id: u64,
         token: PasswordToken,
+        updates_rx: mpsc::Receiver<UpdatesLike>,
     },
 }
 
@@ -121,6 +163,17 @@ impl ActiveConnection {
         }
         self.client.disconnect();
         self.runner_task.abort();
+    }
+}
+
+fn onrustgram_connection_params() -> ConnectionParams {
+    ConnectionParams {
+        device_model: "OnRustGram Desktop".to_string(),
+        system_version: "Windows 11".to_string(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        system_lang_code: "en".to_string(),
+        lang_code: "en".to_string(),
+        ..ConnectionParams::default()
     }
 }
 
@@ -159,10 +212,11 @@ pub fn spawn_telegram_backend(
                         continue;
                     };
                     match internal {
-                        InternalEvent::QrAuthorized { conn_id } => {
+                        InternalEvent::QrAuthorized { conn_id, updates_rx } => {
                             if let Some(conn) = active.as_mut() {
                                 if conn.conn_id == conn_id {
                                     conn.abort_qr();
+                                    conn.updates_rx = Some(updates_rx);
                                     finish_authorization(
                                         conn,
                                         &store,
@@ -174,10 +228,11 @@ pub fn spawn_telegram_backend(
                                 }
                             }
                         }
-                        InternalEvent::QrPasswordRequired { conn_id, token } => {
+                        InternalEvent::QrPasswordRequired { conn_id, token, updates_rx } => {
                             if let Some(conn) = active.as_mut() {
                                 if conn.conn_id == conn_id {
                                     conn.abort_qr();
+                                    conn.updates_rx = Some(updates_rx);
                                     let hint = token.hint().unwrap_or("").to_string();
                                     conn.password_token = Some(token);
                                     emit(BackendEvent::AuthChanged(AuthStage::AwaitingPassword { hint }));
@@ -241,7 +296,11 @@ pub fn spawn_telegram_backend(
                             )));
 
                             let session = Arc::new(FileSession::load_or_create(&session_path));
-                            let pool = SenderPool::new(Arc::clone(&session), api_id);
+                            let pool = SenderPool::with_configuration(
+                                Arc::clone(&session),
+                                api_id,
+                                onrustgram_connection_params(),
+                            );
                             let client = Client::new(pool.handle);
                             let updates_rx = pool.updates;
                             let runner_task = tokio::spawn(pool.runner.run());
@@ -284,6 +343,7 @@ pub fn spawn_telegram_backend(
                                             api_hash_owned,
                                             qr_client,
                                             qr_session,
+                                            updates_rx,
                                             qr_evt_tx,
                                             qr_int_tx,
                                             qr_repaint,
@@ -298,7 +358,7 @@ pub fn spawn_telegram_backend(
                                         runner_task,
                                         updates_task: None,
                                         qr_task: Some(qr_task),
-                                        updates_rx: Some(updates_rx),
+                                        updates_rx: None,
                                         login_token: None,
                                         password_token: None,
                                     });
@@ -306,7 +366,10 @@ pub fn spawn_telegram_backend(
                                 Err(err) => {
                                     runner_task.abort();
                                     emit(BackendEvent::AuthChanged(AuthStage::Disconnected));
-                                    emit(BackendEvent::Error(format_api_error("Telegram connection failed", &err)));
+                                    emit(BackendEvent::Error(format_api_error(
+                                        "Telegram connection failed",
+                                        &err,
+                                    )));
                                 }
                             }
                         }
@@ -327,7 +390,11 @@ pub fn spawn_telegram_backend(
                             )));
 
                             let session = Arc::new(FileSession::load_or_create(&session_path));
-                            let pool = SenderPool::new(Arc::clone(&session), api_id);
+                            let pool = SenderPool::with_configuration(
+                                Arc::clone(&session),
+                                api_id,
+                                onrustgram_connection_params(),
+                            );
                             let client = Client::new(pool.handle);
                             let updates_rx = pool.updates;
                             let runner_task = tokio::spawn(pool.runner.run());
@@ -534,7 +601,6 @@ pub fn spawn_telegram_backend(
                                     fetched += 1;
                                 }
 
-                                // Fetch pinned message if present for the group/channel banner
                                 if let Ok(Some(pinned)) = conn.client.get_pinned_message(peer_ref).await {
                                     let pinned_text = if !pinned.text().is_empty() {
                                         pinned.text().replace('\n', " ")
@@ -609,6 +675,394 @@ pub fn spawn_telegram_backend(
                                 Err(err) => {
                                     emit(BackendEvent::Error(format!(
                                         "Failed to send message: {err}"
+                                    )));
+                                }
+                            }
+                        }
+
+                        BackendCommand::SendFile {
+                            chat,
+                            path,
+                            caption,
+                            reply_to,
+                            send_as_photo,
+                        } => {
+                            let Some(conn) = active.as_ref() else {
+                                continue;
+                            };
+                            let ghost = ghost_state
+                                .read()
+                                .map(|g| g.clone())
+                                .unwrap_or_default();
+                            let Some(peer_ref) = peer_ref_from_summary(&chat) else {
+                                emit(BackendEvent::Error("Invalid peer ID for chat.".into()));
+                                continue;
+                            };
+                            let file_name = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("attachment")
+                                .to_string();
+                            let file_size = std::fs::metadata(&path).ok().map(|m| m.len());
+                            let img = is_image_path(&path);
+
+                            emit(BackendEvent::Status(format!("Uploading {file_name}...")));
+                            match conn.client.upload_file(&path).await {
+                                Ok(uploaded) => {
+                                    let mut input = InputMessage::new().text(caption);
+                                    if let Some(reply_id) = reply_to {
+                                        input = input.reply_to(Some(reply_id));
+                                    }
+                                    input = if send_as_photo && img {
+                                        input.photo(uploaded)
+                                    } else {
+                                        input.file(uploaded)
+                                    };
+                                    match conn.client.send_message(peer_ref, input).await {
+                                        Ok(sent) => {
+                                            let mut stored = message_to_stored(&sent, chat.peer_id);
+                                            stored.attachment_path = Some(path.to_string_lossy().into_owned());
+                                            stored.attachment_name = Some(file_name.clone());
+                                            stored.attachment_size = file_size;
+                                            stored.attachment_is_image = img;
+                                            stored.has_remote_media = false;
+                                            let _ = store.upsert_message(stored, ghost.save_edit_history);
+                                            if ghost.enforce_offline() {
+                                                let _ = enforce_offline(&conn.client).await;
+                                            }
+                                            if let Ok(messages) = store.get_messages(chat.peer_id) {
+                                                emit(BackendEvent::MessagesUpdated {
+                                                    chat_id: chat.peer_id,
+                                                    messages,
+                                                });
+                                            }
+                                            if let Ok(chats) = store.list_chats() {
+                                                emit(BackendEvent::DialogsUpdated(chats));
+                                            }
+                                            emit_stats(&store, &evt_tx, &repaint_ctx);
+                                            emit(BackendEvent::Status(format!(
+                                                "Sent {file_name} to {}.",
+                                                chat.title
+                                            )));
+                                        }
+                                        Err(err) => {
+                                            emit(BackendEvent::Error(format!(
+                                                "Failed to send attachment: {err}"
+                                            )));
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    emit(BackendEvent::Error(format!(
+                                        "Failed to upload {file_name}: {err}"
+                                    )));
+                                }
+                            }
+                        }
+
+                        BackendCommand::DownloadMedia {
+                            chat,
+                            msg_id,
+                            dest_dir,
+                        } => {
+                            let Some(conn) = active.as_ref() else {
+                                continue;
+                            };
+                            let Some(peer_ref) = peer_ref_from_summary(&chat) else {
+                                continue;
+                            };
+                            emit(BackendEvent::Status(format!(
+                                "Downloading media for message #{msg_id}..."
+                            )));
+                            match conn.client.get_messages_by_id(peer_ref, &[msg_id]).await {
+                                Ok(mut list) => {
+                                    if let Some(Some(msg)) = list.pop() {
+                                        let _ = std::fs::create_dir_all(&dest_dir);
+                                        let (fname, is_img) = media_filename_hint(&msg, chat.peer_id, msg_id);
+                                        let dest_path = dest_dir.join(&fname);
+                                        match msg.download_media(&dest_path).await {
+                                            Ok(true) => {
+                                                let size = std::fs::metadata(&dest_path).ok().map(|m| m.len());
+                                                let _ = store.update_message_attachment(
+                                                    chat.peer_id,
+                                                    msg_id,
+                                                    dest_path.to_string_lossy().into_owned(),
+                                                    fname.clone(),
+                                                    size,
+                                                    is_img,
+                                                );
+                                                if let Ok(messages) = store.get_messages(chat.peer_id) {
+                                                    emit(BackendEvent::MessagesUpdated {
+                                                        chat_id: chat.peer_id,
+                                                        messages,
+                                                    });
+                                                }
+                                                emit(BackendEvent::Status(format!(
+                                                    "Downloaded {fname}."
+                                                )));
+                                            }
+                                            Ok(false) => {
+                                                emit(BackendEvent::Error(
+                                                    "Message has no downloadable media.".into(),
+                                                ));
+                                            }
+                                            Err(err) => {
+                                                emit(BackendEvent::Error(format!(
+                                                    "Download failed: {err}"
+                                                )));
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    emit(BackendEvent::Error(format!(
+                                        "Could not fetch message media: {err}"
+                                    )));
+                                }
+                            }
+                        }
+
+                        BackendCommand::EditMessage {
+                            chat,
+                            msg_id,
+                            new_text,
+                        } => {
+                            let Some(conn) = active.as_ref() else {
+                                continue;
+                            };
+                            let ghost = ghost_state
+                                .read()
+                                .map(|g| g.clone())
+                                .unwrap_or_default();
+                            let Some(peer_ref) = peer_ref_from_summary(&chat) else {
+                                continue;
+                            };
+                            match conn
+                                .client
+                                .edit_message(peer_ref, msg_id, InputMessage::new().text(new_text.clone()))
+                                .await
+                            {
+                                Ok(()) => {
+                                    if let Ok(msgs) = store.get_messages(chat.peer_id) {
+                                        if let Some(mut m) = msgs.into_iter().find(|m| m.msg_id == msg_id) {
+                                            m.text = new_text;
+                                            let _ = store.upsert_message(m, ghost.save_edit_history);
+                                        }
+                                    }
+                                    if let Ok(messages) = store.get_messages(chat.peer_id) {
+                                        emit(BackendEvent::MessagesUpdated {
+                                            chat_id: chat.peer_id,
+                                            messages,
+                                        });
+                                    }
+                                    if let Ok(chats) = store.list_chats() {
+                                        emit(BackendEvent::DialogsUpdated(chats));
+                                    }
+                                    emit_stats(&store, &evt_tx, &repaint_ctx);
+                                    emit(BackendEvent::Status(format!("Edited message #{msg_id}.")));
+                                }
+                                Err(err) => {
+                                    emit(BackendEvent::Error(format!("Edit failed: {err}")));
+                                }
+                            }
+                        }
+
+                        BackendCommand::DeleteMessage { chat, msg_id } => {
+                            let Some(conn) = active.as_ref() else {
+                                continue;
+                            };
+                            let ghost = ghost_state
+                                .read()
+                                .map(|g| g.clone())
+                                .unwrap_or_default();
+                            let Some(peer_ref) = peer_ref_from_summary(&chat) else {
+                                continue;
+                            };
+                            match conn.client.delete_messages(peer_ref, &[msg_id]).await {
+                                Ok(_) => {
+                                    let channel_arg = if chat.kind == ChatKind::Channel {
+                                        Some(chat.peer_id)
+                                    } else {
+                                        None
+                                    };
+                                    let _ = store.mark_messages_deleted(
+                                        channel_arg,
+                                        &[msg_id],
+                                        ghost.save_deleted_messages,
+                                    );
+                                    if let Ok(messages) = store.get_messages(chat.peer_id) {
+                                        emit(BackendEvent::MessagesUpdated {
+                                            chat_id: chat.peer_id,
+                                            messages,
+                                        });
+                                    }
+                                    if let Ok(chats) = store.list_chats() {
+                                        emit(BackendEvent::DialogsUpdated(chats));
+                                    }
+                                    emit_stats(&store, &evt_tx, &repaint_ctx);
+                                    emit(BackendEvent::Status(format!("Deleted message #{msg_id}.")));
+                                }
+                                Err(err) => {
+                                    emit(BackendEvent::Error(format!("Delete failed: {err}")));
+                                }
+                            }
+                        }
+
+                        BackendCommand::PinMessage {
+                            chat,
+                            msg_id,
+                            text_preview,
+                        } => {
+                            let Some(conn) = active.as_ref() else {
+                                continue;
+                            };
+                            let Some(peer_ref) = peer_ref_from_summary(&chat) else {
+                                continue;
+                            };
+                            match conn.client.pin_message(peer_ref, msg_id).await {
+                                Ok(()) => {
+                                    let _ = store.set_chat_pinned_message(
+                                        chat.peer_id,
+                                        Some(text_preview),
+                                    );
+                                    if let Ok(chats) = store.list_chats() {
+                                        emit(BackendEvent::DialogsUpdated(chats));
+                                    }
+                                    emit(BackendEvent::Status(format!("Pinned message #{msg_id}.")));
+                                }
+                                Err(err) => {
+                                    emit(BackendEvent::Error(format!("Pin failed: {err}")));
+                                }
+                            }
+                        }
+
+                        BackendCommand::CreateGroup { title, members } => {
+                            let Some(conn) = active.as_ref() else {
+                                continue;
+                            };
+                            let result: Result<(), InvocationError> = if members.is_empty() {
+                                conn.client
+                                    .invoke(&tl::functions::channels::CreateChannel {
+                                        broadcast: false,
+                                        megagroup: true,
+                                        for_import: false,
+                                        forum: false,
+                                        title: title.clone(),
+                                        about: String::new(),
+                                        geo_point: None,
+                                        address: None,
+                                        ttl_period: None,
+                                    })
+                                    .await
+                                    .map(|_| ())
+                            } else {
+                                let users = members
+                                    .into_iter()
+                                    .map(|(uid, hash)| {
+                                        tl::enums::InputUser::User(tl::types::InputUser {
+                                            user_id: uid,
+                                            access_hash: hash,
+                                        })
+                                    })
+                                    .collect();
+                                conn.client
+                                    .invoke(&tl::functions::messages::CreateChat {
+                                        users,
+                                        title: title.clone(),
+                                        ttl_period: None,
+                                    })
+                                    .await
+                                    .map(|_| ())
+                            };
+                            match result {
+                                Ok(()) => {
+                                    load_and_emit_dialogs(
+                                        &conn.client,
+                                        &conn.session,
+                                        &store,
+                                        &evt_tx,
+                                        &repaint_ctx,
+                                    )
+                                    .await;
+                                    emit(BackendEvent::Status(format!("Created group '{title}'.")));
+                                }
+                                Err(err) => {
+                                    emit(BackendEvent::Error(format!(
+                                        "Could not create group: {err}"
+                                    )));
+                                }
+                            }
+                        }
+
+                        BackendCommand::CreateChannel { title, about } => {
+                            let Some(conn) = active.as_ref() else {
+                                continue;
+                            };
+                            match conn
+                                .client
+                                .invoke(&tl::functions::channels::CreateChannel {
+                                    broadcast: true,
+                                    megagroup: false,
+                                    for_import: false,
+                                    forum: false,
+                                    title: title.clone(),
+                                    about,
+                                    geo_point: None,
+                                    address: None,
+                                    ttl_period: None,
+                                })
+                                .await
+                            {
+                                Ok(_) => {
+                                    load_and_emit_dialogs(
+                                        &conn.client,
+                                        &conn.session,
+                                        &store,
+                                        &evt_tx,
+                                        &repaint_ctx,
+                                    )
+                                    .await;
+                                    emit(BackendEvent::Status(format!(
+                                        "Created channel '{title}'."
+                                    )));
+                                }
+                                Err(err) => {
+                                    emit(BackendEvent::Error(format!(
+                                        "Could not create channel: {err}"
+                                    )));
+                                }
+                            }
+                        }
+
+                        BackendCommand::AddContact {
+                            first_name,
+                            last_name,
+                            phone,
+                        } => {
+                            let Some(conn) = active.as_ref() else {
+                                continue;
+                            };
+                            let req = tl::functions::contacts::ImportContacts {
+                                contacts: vec![tl::enums::InputContact::InputPhoneContact(
+                                    tl::types::InputPhoneContact {
+                                        client_id: now_unix(),
+                                        phone: phone.clone(),
+                                        first_name: first_name.clone(),
+                                        last_name: last_name.clone(),
+                                        note: None,
+                                    },
+                                )],
+                            };
+                            match conn.client.invoke(&req).await {
+                                Ok(_) => {
+                                    load_and_emit_contacts(&conn.client, &evt_tx, &repaint_ctx).await;
+                                    emit(BackendEvent::Status(format!(
+                                        "Added contact {first_name} {last_name}."
+                                    )));
+                                }
+                                Err(err) => {
+                                    emit(BackendEvent::Error(format!(
+                                        "Could not add contact: {err}"
                                     )));
                                 }
                             }
@@ -705,17 +1159,36 @@ pub fn spawn_telegram_backend(
     (cmd_tx, evt_rx)
 }
 
+fn contains_login_token_update(u: &UpdatesLike) -> bool {
+    let UpdatesLike::Updates(updates) = u else {
+        return false;
+    };
+    match updates {
+        tl::enums::Updates::UpdateShort(s) => matches!(s.update, tl::enums::Update::LoginToken),
+        tl::enums::Updates::Updates(u) => u
+            .updates
+            .iter()
+            .any(|item| matches!(item, tl::enums::Update::LoginToken)),
+        tl::enums::Updates::Combined(c) => c
+            .updates
+            .iter()
+            .any(|item| matches!(item, tl::enums::Update::LoginToken)),
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_qr_login_loop(
     conn_id: u64,
     api_id: i32,
     api_hash: String,
     client: Client,
     session: Arc<FileSession>,
+    mut updates_rx: mpsc::Receiver<UpdatesLike>,
     evt_tx: mpsc::UnboundedSender<BackendEvent>,
     int_tx: mpsc::UnboundedSender<InternalEvent>,
     repaint_ctx: egui::Context,
 ) {
-    let mut last_url = String::new();
     let mut consecutive_errors = 0u32;
 
     loop {
@@ -730,15 +1203,35 @@ async fn run_qr_login_loop(
                 consecutive_errors = 0;
                 let encoded = URL_SAFE_NO_PAD.encode(&t.token);
                 let login_url = format!("tg://login?token={encoded}");
-                if login_url != last_url {
-                    last_url = login_url.clone();
-                    let _ = evt_tx.send(BackendEvent::AuthChanged(AuthStage::QrReady {
-                        login_url,
-                        expires: t.expires,
-                    }));
-                    repaint_ctx.request_repaint();
+                let _ = evt_tx.send(BackendEvent::AuthChanged(AuthStage::QrReady {
+                    login_url,
+                    expires: t.expires,
+                }));
+                repaint_ctx.request_repaint();
+
+                // Hold the QR code rock-solid until EITHER Telegram pushes UpdateLoginToken
+                // (instantaneous when scanned on mobile!) OR the token expires (~28s).
+                let wait_secs = ((t.expires as i64) - now_unix() - 2).clamp(5, 28) as u64;
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
+                loop {
+                    tokio::select! {
+                        maybe_upd = updates_rx.recv() => {
+                            match maybe_upd {
+                                Some(upd) if contains_login_token_update(&upd) => {
+                                    // Phone scanned and approved! Re-export immediately to finalize.
+                                    break;
+                                }
+                                Some(_) => {
+                                    // Ignore unrelated pre-auth updates and keep waiting.
+                                }
+                                None => break,
+                            }
+                        }
+                        _ = tokio::time::sleep_until(deadline) => {
+                            break;
+                        }
+                    }
                 }
-                tokio::time::sleep(Duration::from_secs(2)).await;
             }
             Ok(tl::enums::auth::LoginToken::MigrateTo(m)) => {
                 let _ = session.set_home_dc_id(m.dc_id).await;
@@ -746,25 +1239,35 @@ async fn run_qr_login_loop(
                 match client.invoke_in_dc(m.dc_id, &import_req).await {
                     Ok(tl::enums::auth::LoginToken::Success(s)) => {
                         complete_qr_session(&client, &session, s.authorization).await;
-                        let _ = int_tx.send(InternalEvent::QrAuthorized { conn_id });
+                        let _ = int_tx.send(InternalEvent::QrAuthorized {
+                            conn_id,
+                            updates_rx,
+                        });
                         return;
                     }
                     Ok(tl::enums::auth::LoginToken::Token(t)) => {
                         let encoded = URL_SAFE_NO_PAD.encode(&t.token);
                         let login_url = format!("tg://login?token={encoded}");
-                        last_url = login_url.clone();
                         let _ = evt_tx.send(BackendEvent::AuthChanged(AuthStage::QrReady {
                             login_url,
                             expires: t.expires,
                         }));
                         repaint_ctx.request_repaint();
-                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        tokio::time::sleep(Duration::from_secs(3)).await;
                     }
                     Ok(tl::enums::auth::LoginToken::MigrateTo(_)) => {
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }
                     Err(err) if err.is("SESSION_PASSWORD_NEEDED") => {
-                        fetch_and_send_2fa(&client, conn_id, &evt_tx, &int_tx, &repaint_ctx).await;
+                        fetch_and_send_2fa(
+                            &client,
+                            conn_id,
+                            updates_rx,
+                            &evt_tx,
+                            &int_tx,
+                            &repaint_ctx,
+                        )
+                        .await;
                         return;
                     }
                     Err(err) => {
@@ -780,11 +1283,22 @@ async fn run_qr_login_loop(
             }
             Ok(tl::enums::auth::LoginToken::Success(s)) => {
                 complete_qr_session(&client, &session, s.authorization).await;
-                let _ = int_tx.send(InternalEvent::QrAuthorized { conn_id });
+                let _ = int_tx.send(InternalEvent::QrAuthorized {
+                    conn_id,
+                    updates_rx,
+                });
                 return;
             }
             Err(err) if err.is("SESSION_PASSWORD_NEEDED") => {
-                fetch_and_send_2fa(&client, conn_id, &evt_tx, &int_tx, &repaint_ctx).await;
+                fetch_and_send_2fa(
+                    &client,
+                    conn_id,
+                    updates_rx,
+                    &evt_tx,
+                    &int_tx,
+                    &repaint_ctx,
+                )
+                .await;
                 return;
             }
             Err(err) => {
@@ -810,6 +1324,7 @@ async fn run_qr_login_loop(
 async fn fetch_and_send_2fa(
     client: &Client,
     conn_id: u64,
+    updates_rx: mpsc::Receiver<UpdatesLike>,
     evt_tx: &mpsc::UnboundedSender<BackendEvent>,
     int_tx: &mpsc::UnboundedSender<InternalEvent>,
     repaint_ctx: &egui::Context,
@@ -818,7 +1333,11 @@ async fn fetch_and_send_2fa(
         Ok(pw_enum) => {
             let pw: tl::types::account::Password = pw_enum.into();
             let token = PasswordToken::new(pw);
-            let _ = int_tx.send(InternalEvent::QrPasswordRequired { conn_id, token });
+            let _ = int_tx.send(InternalEvent::QrPasswordRequired {
+                conn_id,
+                token,
+                updates_rx,
+            });
         }
         Err(err) => {
             let _ = evt_tx.send(BackendEvent::AuthChanged(AuthStage::Disconnected));
@@ -868,7 +1387,7 @@ fn format_api_error(prefix: &str, err: &InvocationError) -> String {
         || err.is("API_ID_DISABLED")
     {
         format!(
-            "{prefix}: Telegram rate-limited the shared open-source API key ({err}). Open 'API Settings' below and paste your free API ID & Hash from my.telegram.org."
+            "{prefix}: Telegram rate-limited this API key ({err}). Open 'API Settings' below and paste your free API ID & Hash from my.telegram.org/apps."
         )
     } else {
         format!("{prefix}: {err}")
@@ -1083,7 +1602,6 @@ async fn load_and_emit_dialogs(
     evt_tx: &mpsc::UnboundedSender<BackendEvent>,
     repaint_ctx: &egui::Context,
 ) {
-    // 1. Main dialogs (folder_id = 0)
     let mut iter = client.iter_dialogs().limit(80);
     while let Ok(Some(dialog)) = iter.next().await {
         if matches!(dialog.raw, tl::enums::Dialog::Folder(_)) {
@@ -1098,7 +1616,6 @@ async fn load_and_emit_dialogs(
         }
     }
 
-    // 2. Archived folder dialogs (folder_id = 1) — real archived groups, channels, & chats!
     load_archived_folder_dialogs(client, session, store).await;
 
     if let Ok(chats) = store.list_chats() {
@@ -1523,6 +2040,9 @@ fn message_to_stored(msg: &Message, chat_id: i64) -> StoredMessage {
         tl::enums::MessageReplyHeader::MessageReplyStoryHeader(_) => None,
     });
 
+    let (attachment_name, attachment_size, attachment_is_image, has_remote_media) =
+        extract_media_meta(msg);
+
     StoredMessage {
         chat_id,
         msg_id: msg.id(),
@@ -1530,6 +2050,11 @@ fn message_to_stored(msg: &Message, chat_id: i64) -> StoredMessage {
         sender_id: msg.sender_id().and_then(PeerId::bot_api_dialog_id),
         text: msg.text().to_string(),
         media_badge: media_label(msg),
+        attachment_path: None,
+        attachment_name,
+        attachment_size,
+        attachment_is_image,
+        has_remote_media,
         timestamp: msg.date().as_second(),
         is_outgoing: msg.outgoing(),
         reply_to_msg_id,
@@ -1539,11 +2064,52 @@ fn message_to_stored(msg: &Message, chat_id: i64) -> StoredMessage {
     }
 }
 
+fn extract_media_meta(msg: &Message) -> (Option<String>, Option<u64>, bool, bool) {
+    let Some(media) = msg.media() else {
+        return (None, None, false, false);
+    };
+    match media {
+        Media::Photo(_) => (Some(format!("photo_{}.jpg", msg.id())), None, true, true),
+        Media::Document(doc) => {
+            let name = doc
+                .name()
+                .filter(|n| !n.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("file_{}.bin", msg.id()));
+            let is_img = doc
+                .mime_type()
+                .is_some_and(|m| m.starts_with("image/"))
+                || is_image_path(std::path::Path::new(&name));
+            let size = doc.size().map(|sz| sz as u64);
+            (Some(name), size, is_img, true)
+        }
+        Media::Sticker(s) => {
+            let name = format!("sticker_{}.webp", msg.id());
+            let size = s.document.size().map(|sz| sz as u64);
+            (Some(name), size, true, true)
+        }
+        _ => (None, None, false, false),
+    }
+}
+
+fn media_filename_hint(msg: &Message, chat_id: i64, msg_id: i32) -> (String, bool) {
+    let (name_opt, _, is_img, _) = extract_media_meta(msg);
+    let safe_name = name_opt
+        .unwrap_or_else(|| format!("media_{chat_id}_{msg_id}.bin"))
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            _ => c,
+        })
+        .collect();
+    (safe_name, is_img)
+}
+
 fn media_label(msg: &Message) -> Option<String> {
     let media = msg.media()?;
     let label = match media {
         Media::Photo(_) => "[Photo]",
-        Media::Document(_) => "[Document / Media]",
+        Media::Document(_) => "[Document]",
         Media::Sticker(_) => "[Sticker]",
         Media::Contact(_) => "[Contact]",
         Media::Poll(_) => "[Poll]",

@@ -45,6 +45,9 @@ pub enum Icon {
     Question,
     Paperclip,
     MutualArrows,
+    Emoji,
+    Document,
+    Download,
 }
 
 pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -592,6 +595,54 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.line_segment(
                 [pos2(c.x - s * 0.12, y2 + s * 0.14), pos2(c.x - s * 0.28, y2)],
                 thin,
+            );
+        }
+        Icon::Emoji => {
+            painter.circle_stroke(c, s * 0.34, thin);
+            painter.circle_filled(pos2(c.x - s * 0.12, c.y - s * 0.08), s * 0.05, color);
+            painter.circle_filled(pos2(c.x + s * 0.12, c.y - s * 0.08), s * 0.05, color);
+            let smile: Vec<Pos2> = (0..=8)
+                .map(|i| {
+                    let a = 0.18 * PI + (i as f32 / 8.0) * (0.64 * PI);
+                    pos2(c.x + a.cos() * s * 0.17, c.y + s * 0.02 + a.sin() * s * 0.15)
+                })
+                .collect();
+            painter.add(egui::Shape::line(smile, thin));
+        }
+        Icon::Document => {
+            let pts = vec![
+                pos2(c.x - s * 0.26, c.y - s * 0.34),
+                pos2(c.x + s * 0.10, c.y - s * 0.34),
+                pos2(c.x + s * 0.28, c.y - s * 0.16),
+                pos2(c.x + s * 0.28, c.y + s * 0.34),
+                pos2(c.x - s * 0.26, c.y + s * 0.34),
+            ];
+            painter.add(egui::Shape::closed_line(pts, thin));
+            painter.line_segment(
+                [pos2(c.x - s * 0.14, c.y - s * 0.02), pos2(c.x + s * 0.16, c.y - s * 0.02)],
+                thin,
+            );
+            painter.line_segment(
+                [pos2(c.x - s * 0.14, c.y + s * 0.14), pos2(c.x + s * 0.12, c.y + s * 0.14)],
+                thin,
+            );
+        }
+        Icon::Download => {
+            painter.line_segment(
+                [pos2(c.x, c.y - s * 0.30), pos2(c.x, c.y + s * 0.14)],
+                stroke,
+            );
+            painter.line_segment(
+                [pos2(c.x - s * 0.18, c.y - s * 0.02), pos2(c.x, c.y + s * 0.16)],
+                stroke,
+            );
+            painter.line_segment(
+                [pos2(c.x + s * 0.18, c.y - s * 0.02), pos2(c.x, c.y + s * 0.16)],
+                stroke,
+            );
+            painter.line_segment(
+                [pos2(c.x - s * 0.28, c.y + s * 0.30), pos2(c.x + s * 0.28, c.y + s * 0.30)],
+                stroke,
             );
         }
     }

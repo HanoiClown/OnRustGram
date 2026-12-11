@@ -150,9 +150,19 @@ impl ArchiveStore {
                 }
                 incoming.edit_history = history;
 
-                // Keep prior sender name if update omitted it.
+                // Keep prior sender name and local attachment metadata if update omitted them.
                 if incoming.sender_name.is_empty() {
                     incoming.sender_name = prev.sender_name;
+                }
+                if incoming.attachment_path.is_none() {
+                    incoming.attachment_path = prev.attachment_path;
+                    incoming.attachment_is_image = incoming.attachment_is_image || prev.attachment_is_image;
+                }
+                if incoming.attachment_name.is_none() {
+                    incoming.attachment_name = prev.attachment_name;
+                }
+                if incoming.attachment_size.is_none() {
+                    incoming.attachment_size = prev.attachment_size;
                 }
             }
 
@@ -327,6 +337,36 @@ impl ArchiveStore {
         Ok(())
     }
 
+    pub fn update_message_attachment(
+        &self,
+        chat_id: i64,
+        msg_id: i32,
+        path: String,
+        name: String,
+        size: Option<u64>,
+        is_image: bool,
+    ) -> Result<()> {
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(MESSAGES_TABLE)?;
+            let key = (chat_id, msg_id);
+            let existing = table
+                .get(key)?
+                .and_then(|g| serde_json::from_slice::<StoredMessage>(g.value()).ok());
+            if let Some(mut msg) = existing {
+                msg.attachment_path = Some(path);
+                msg.attachment_name = Some(name);
+                msg.attachment_size = size;
+                msg.attachment_is_image = is_image;
+                msg.has_remote_media = false;
+                let bytes = serde_json::to_vec(&msg)?;
+                table.insert(key, bytes.as_slice())?;
+            }
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
     pub fn clear_unread(&self, chat_id: i64) -> Result<()> {
         let write_txn = self.db.begin_write()?;
         {
@@ -411,13 +451,8 @@ mod tests {
             sender_name: "Alice".into(),
             sender_id: Some(42),
             text: "Do not delete this!".into(),
-            media_badge: None,
             timestamp: 1000,
-            is_outgoing: false,
-            reply_to_msg_id: None,
-            is_deleted: false,
-            deleted_at: None,
-            edit_history: vec![],
+            ..Default::default()
         };
         store.upsert_message(msg, true).unwrap();
 
@@ -447,13 +482,8 @@ mod tests {
             sender_name: "Bob".into(),
             sender_id: Some(100),
             text: "Original text".into(),
-            media_badge: None,
             timestamp: 500,
-            is_outgoing: false,
-            reply_to_msg_id: None,
-            is_deleted: false,
-            deleted_at: None,
-            edit_history: vec![],
+            ..Default::default()
         };
         let (_, edited0) = store.upsert_message(base.clone(), true).unwrap();
         assert!(!edited0);
@@ -539,5 +569,46 @@ mod tests {
         assert_eq!(id2, 24680);
         assert_eq!(hash2, "abcdef1234567890abcdef1234567890");
         assert!(is_custom2);
+    }
+
+    #[test]
+    fn attachment_metadata_persists_across_message_updates() {
+        let path = temp_db_path("attachments");
+        let store = ArchiveStore::open(&path).unwrap();
+
+        let msg = StoredMessage {
+            chat_id: 55,
+            msg_id: 10,
+            sender_name: "You".into(),
+            text: "Check this report".into(),
+            media_badge: Some("[Document]".into()),
+            attachment_path: Some("C:\\tmp\\report.pdf".into()),
+            attachment_name: Some("report.pdf".into()),
+            attachment_size: Some(48_120),
+            attachment_is_image: false,
+            timestamp: 2000,
+            is_outgoing: true,
+            ..Default::default()
+        };
+        store.upsert_message(msg, true).unwrap();
+
+        // Simulate a later text edit that doesn't re-specify local attachment path
+        let edit = StoredMessage {
+            chat_id: 55,
+            msg_id: 10,
+            sender_name: "You".into(),
+            text: "Check this updated report".into(),
+            timestamp: 2000,
+            is_outgoing: true,
+            ..Default::default()
+        };
+        store.upsert_message(edit, true).unwrap();
+
+        let loaded = store.get_messages(55).unwrap();
+        assert_eq!(loaded[0].attachment_name.as_deref(), Some("report.pdf"));
+        assert_eq!(loaded[0].attachment_size, Some(48_120));
+        assert_eq!(loaded[0].edit_history.len(), 1);
+
+        let _ = fs::remove_file(path);
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "OnRustGram"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "Clean-room Rust desktop Telegram client with authentic Telegram/AyuGram Night Mode UI, Ghost Mode, Anti-Delete, and Edit History."
@@ -27,11 +27,13 @@ grammers-client = "0.12"
 grammers-mtsender = "0.12"
 grammers-session = { version = "0.12", default-features = false, features = ["serde"] }
 grammers-tl-types = "0.12"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 redb = "5"
+rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "rt-multi-thread", "macros", "sync", "time"] }
 
 [profile.release]
 opt-level = 3

@@ -87,6 +87,15 @@ pub struct Strings {
     pub api_settings: &'static str,
     pub message_placeholder: &'static str,
     pub no_archived_chats: &'static str,
+    pub attach_files: &'static str,
+    pub edit_message: &'static str,
+    pub delete_message: &'static str,
+    pub pin_message: &'static str,
+    pub download_media: &'static str,
+    pub open_file: &'static str,
+    pub create_btn: &'static str,
+    pub cancel_btn: &'static str,
+    pub drop_files_hint: &'static str,
 }
 
 pub fn strings(lang: UiLanguage) -> Strings {
@@ -155,6 +164,15 @@ pub fn strings(lang: UiLanguage) -> Strings {
             api_settings: "API Settings (optional)",
             message_placeholder: "Message...",
             no_archived_chats: "No archived chats yet",
+            attach_files: "Attach files or photos",
+            edit_message: "Edit",
+            delete_message: "Delete",
+            pin_message: "Pin message",
+            download_media: "Download",
+            open_file: "Open file",
+            create_btn: "Create",
+            cancel_btn: "Cancel",
+            drop_files_hint: "Drop files here to attach",
         },
         UiLanguage::Russian => Strings {
             search: "Поиск",
@@ -220,6 +238,15 @@ pub fn strings(lang: UiLanguage) -> Strings {
             api_settings: "Настройки API (необязательно)",
             message_placeholder: "Сообщение...",
             no_archived_chats: "В архиве пока нет чатов",
+            attach_files: "Прикрепить файлы или фото",
+            edit_message: "Изменить",
+            delete_message: "Удалить",
+            pin_message: "Закрепить",
+            download_media: "Скачать",
+            open_file: "Открыть файл",
+            create_btn: "Создать",
+            cancel_btn: "Отмена",
+            drop_files_hint: "Перетащите файлы сюда",
         },
     }
 }
