@@ -96,6 +96,14 @@ pub struct Strings {
     pub create_btn: &'static str,
     pub cancel_btn: &'static str,
     pub drop_files_hint: &'static str,
+    pub forward_message: &'static str,
+    pub forward_no_quote: &'static str,
+    pub select_message: &'static str,
+    pub forensic_feed: &'static str,
+    pub load_older: &'static str,
+    pub draft_prefix: &'static str,
+    pub forwarded_from_label: &'static str,
+    pub mark_read_after_reply: &'static str,
 }
 
 pub fn strings(lang: UiLanguage) -> Strings {
@@ -173,6 +181,14 @@ pub fn strings(lang: UiLanguage) -> Strings {
             create_btn: "Create",
             cancel_btn: "Cancel",
             drop_files_hint: "Drop files here to attach",
+            forward_message: "Forward",
+            forward_no_quote: "Forward without author",
+            select_message: "Select",
+            forensic_feed: "Deleted & Edited Feed",
+            load_older: "Load older messages",
+            draft_prefix: "Draft:",
+            forwarded_from_label: "Forwarded from",
+            mark_read_after_reply: "Mark chat read automatically after I reply",
         },
         UiLanguage::Russian => Strings {
             search: "Поиск",
@@ -247,6 +263,14 @@ pub fn strings(lang: UiLanguage) -> Strings {
             create_btn: "Создать",
             cancel_btn: "Отмена",
             drop_files_hint: "Перетащите файлы сюда",
+            forward_message: "Переслать",
+            forward_no_quote: "Переслать без автора",
+            select_message: "Выбрать",
+            forensic_feed: "Лента удалённых и изменений",
+            load_older: "Загрузить старые сообщения",
+            draft_prefix: "Черновик:",
+            forwarded_from_label: "Переслано от",
+            mark_read_after_reply: "Отмечать прочитанным после моего ответа",
         },
     }
 }

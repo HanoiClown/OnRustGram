@@ -17,14 +17,21 @@ use crate::models::{
     StoredMessage, dc_location_label, format_file_size, format_time_full, format_time_hms,
     format_time_short, initials_for, is_image_path, is_text_previewable_path, now_unix,
 };
+use crate::richtext::{
+    build_diff_layout_job, build_rich_layout_job, extract_code_blocks, extract_urls,
+    parse_outgoing_markdown,
+};
 use crate::session::FileSession;
 use crate::storage::ArchiveStore;
-use crate::telegram::{BackendCommand, BackendEvent, spawn_telegram_backend};
+use crate::telegram::{
+    BackendCommand, BackendEvent, spawn_telegram_backend, toggle_local_reaction,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsPage {
     Main,
     OnRustGram,
+    ForensicFeed,
     Notifications,
     ChatSettings,
     ChatFolders,
@@ -43,6 +50,7 @@ enum ActiveModal {
     CreateGroup,
     CreateChannel,
     AddContact,
+    ForwardPicker,
 }
 
 #[derive(Debug, Clone)]
@@ -196,6 +204,21 @@ pub struct OnRustGramApp {
     reply_to_msg: Option<(i32, String)>,
     editing_msg: Option<(i32, String)>,
 
+    // Phase B: Spoilers, multi-select, forwarding, jump-to-message, pagination, typing, forensics
+    revealed_spoilers: HashSet<(i64, i32)>,
+    selected_msg_ids: HashSet<i32>,
+    forward_source_chat: Option<ChatSummary>,
+    forward_msg_ids: Vec<i32>,
+    forward_drop_author: bool,
+    forward_search: String,
+    scroll_to_msg_id: Option<i32>,
+    highlight_msg: Option<(i32, f64)>,
+    loading_older_chat: Option<i64>,
+    exhausted_older_chats: HashSet<i64>,
+    typing_indicators: HashMap<i64, (String, String, f64)>,
+    forensic_filter: u8,
+    forensic_search: String,
+
     // Sandbox simulator counter
     demo_next_msg_id: i32,
 
@@ -313,6 +336,19 @@ impl OnRustGramApp {
             composer_text: String::new(),
             reply_to_msg: None,
             editing_msg: None,
+            revealed_spoilers: HashSet::new(),
+            selected_msg_ids: HashSet::new(),
+            forward_source_chat: None,
+            forward_msg_ids: Vec::new(),
+            forward_drop_author: false,
+            forward_search: String::new(),
+            scroll_to_msg_id: None,
+            highlight_msg: None,
+            loading_older_chat: None,
+            exhausted_older_chats: HashSet::new(),
+            typing_indicators: HashMap::new(),
+            forensic_filter: 0,
+            forensic_search: String::new(),
             demo_next_msg_id: 700,
             toast: None,
             stats_total,
@@ -402,6 +438,28 @@ impl OnRustGramApp {
                 BackendEvent::MessagesUpdated { chat_id, messages } => {
                     self.messages_by_chat.insert(chat_id, messages);
                 }
+                BackendEvent::OlderMessagesLoaded {
+                    chat_id,
+                    fetched_count,
+                    messages,
+                } => {
+                    if self.loading_older_chat == Some(chat_id) {
+                        self.loading_older_chat = None;
+                    }
+                    if fetched_count == 0 {
+                        self.exhausted_older_chats.insert(chat_id);
+                    }
+                    self.messages_by_chat.insert(chat_id, messages);
+                }
+                BackendEvent::TypingIndicator {
+                    chat_id,
+                    sender_name,
+                    action,
+                } => {
+                    let expires = now_unix() as f64 + 6.0;
+                    self.typing_indicators
+                        .insert(chat_id, (sender_name, action, expires));
+                }
                 BackendEvent::ArchiveStats {
                     total,
                     deleted,
@@ -433,9 +491,27 @@ impl OnRustGramApp {
     }
 
     fn select_chat(&mut self, chat: ChatSummary) {
+        // Persist unsent draft for the previous chat before switching
+        if let Some(prev_id) = self.selected_chat_id {
+            if prev_id != chat.peer_id && self.editing_msg.is_none() {
+                let draft = if self.composer_text.trim().is_empty() {
+                    None
+                } else {
+                    Some(self.composer_text.clone())
+                };
+                let _ = self.store.set_chat_draft(prev_id, draft.clone());
+                if let Some(prev_chat) = self.chats.iter_mut().find(|c| c.peer_id == prev_id) {
+                    prev_chat.draft_text = draft;
+                }
+            }
+        }
+
         let chat_id = chat.peer_id;
         self.selected_chat_id = Some(chat_id);
         self.reply_to_msg = None;
+        self.editing_msg = None;
+        self.selected_msg_ids.clear();
+        self.composer_text = chat.draft_text.clone().unwrap_or_default();
 
         if let Ok(local_msgs) = self.store.get_messages(chat_id) {
             self.messages_by_chat.insert(chat_id, local_msgs);
@@ -443,7 +519,7 @@ impl OnRustGramApp {
 
         if matches!(self.auth_stage, AuthStage::Authorized { .. }) {
             let _ = self.cmd_tx.send(BackendCommand::LoadMessages { chat });
-        } else if !self.config.ghost.suppress_read_receipts() {
+        } else if !self.config.ghost.suppress_read_receipts_for(chat_id) {
             let _ = self.store.clear_unread(chat_id);
             self.refresh_local_state();
         }
@@ -741,7 +817,9 @@ impl OnRustGramApp {
                 .get(&chat.peer_id)
                 .and_then(|v| v.iter().find(|m| m.msg_id == edit_id).cloned())
             {
-                existing.text = new_text;
+                let (plain, ents) = parse_outgoing_markdown(&new_text);
+                existing.text = plain;
+                existing.entities = ents;
                 let _ = self
                     .store
                     .upsert_message(existing, self.config.ghost.save_edit_history);
@@ -758,6 +836,7 @@ impl OnRustGramApp {
         }
         let reply_to = self.reply_to_msg.as_ref().map(|(id, _)| *id);
         self.composer_text.clear();
+        let _ = self.store.set_chat_draft(chat.peer_id, None);
         self.reply_to_msg = None;
         self.emoji_picker_open = false;
 
@@ -782,12 +861,14 @@ impl OnRustGramApp {
                         } else {
                             "[Document]".to_string()
                         };
+                        let (plain_cap, cap_ents) = parse_outgoing_markdown(&caption);
                         let msg = StoredMessage {
                             chat_id: chat.peer_id,
                             msg_id: self.demo_next_msg_id,
                             sender_name: "You".into(),
                             sender_id: Some(1),
-                            text: caption,
+                            text: plain_cap,
+                            entities: cap_ents,
                             media_badge: Some(badge),
                             attachment_path: Some(att.path.to_string_lossy().into_owned()),
                             attachment_name: Some(att.name.clone()),
@@ -802,6 +883,11 @@ impl OnRustGramApp {
                         let _ = self
                             .store
                             .upsert_message(msg, self.config.ghost.save_edit_history);
+                        if self.config.ghost.mark_read_after_reply
+                            || !self.config.ghost.suppress_read_receipts_for(chat.peer_id)
+                        {
+                            let _ = self.store.clear_unread(chat.peer_id);
+                        }
                         self.refresh_local_state();
                         self.toast = Some((
                             format!("Attached and sent '{}' ({}).", att.name, format_file_size(att.size)),
@@ -823,12 +909,14 @@ impl OnRustGramApp {
             }
             _ => {
                 self.demo_next_msg_id += 1;
+                let (plain, ents) = parse_outgoing_markdown(&text);
                 let msg = StoredMessage {
                     chat_id: chat.peer_id,
                     msg_id: self.demo_next_msg_id,
                     sender_name: "You".into(),
                     sender_id: Some(1),
-                    text,
+                    text: plain,
+                    entities: ents,
                     timestamp: now_unix(),
                     is_outgoing: true,
                     reply_to_msg_id: reply_to,
@@ -837,8 +925,199 @@ impl OnRustGramApp {
                 let _ = self
                     .store
                     .upsert_message(msg, self.config.ghost.save_edit_history);
+                if self.config.ghost.mark_read_after_reply
+                    || !self.config.ghost.suppress_read_receipts_for(chat.peer_id)
+                {
+                    let _ = self.store.clear_unread(chat.peer_id);
+                }
                 self.refresh_local_state();
             }
+        }
+    }
+
+    fn toggle_reaction(
+        &mut self,
+        chat: ChatSummary,
+        msg_id: i32,
+        emoji: String,
+        currently_chosen: bool,
+    ) {
+        if matches!(self.auth_stage, AuthStage::Authorized { .. }) {
+            let _ = self.cmd_tx.send(BackendCommand::SendReaction {
+                chat,
+                msg_id,
+                emoji,
+                remove: currently_chosen,
+            });
+        } else if let Some(m) = self
+            .messages_by_chat
+            .get(&chat.peer_id)
+            .and_then(|list| list.iter().find(|x| x.msg_id == msg_id).cloned())
+        {
+            let updated = toggle_local_reaction(m.reactions, &emoji, currently_chosen);
+            let _ = self
+                .store
+                .update_message_reactions(chat.peer_id, msg_id, updated);
+            self.refresh_local_state();
+        }
+    }
+
+    fn vote_poll(&mut self, chat: ChatSummary, msg_id: i32, option_bytes: Vec<u8>) {
+        if matches!(self.auth_stage, AuthStage::Authorized { .. }) {
+            let _ = self.cmd_tx.send(BackendCommand::VotePoll {
+                chat,
+                msg_id,
+                options: vec![option_bytes],
+            });
+        } else if let Some(mut poll) = self
+            .messages_by_chat
+            .get(&chat.peer_id)
+            .and_then(|list| list.iter().find(|x| x.msg_id == msg_id))
+            .and_then(|m| m.poll.clone())
+        {
+            if poll.closed {
+                return;
+            }
+            if !poll.multiple_choice {
+                for opt in &mut poll.options {
+                    if opt.chosen {
+                        opt.chosen = false;
+                        opt.voters = (opt.voters - 1).max(0);
+                        poll.total_voters = (poll.total_voters - 1).max(0);
+                    }
+                }
+            }
+            if let Some(target) = poll.options.iter_mut().find(|o| o.option_bytes == option_bytes) {
+                if !target.chosen {
+                    target.chosen = true;
+                    target.voters += 1;
+                    poll.total_voters += 1;
+                }
+            }
+            let _ = self.store.update_message_poll(chat.peer_id, msg_id, poll);
+            self.refresh_local_state();
+        }
+    }
+
+    fn open_forward_picker(
+        &mut self,
+        from_chat: ChatSummary,
+        mut msg_ids: Vec<i32>,
+        drop_author: bool,
+    ) {
+        msg_ids.sort_unstable();
+        msg_ids.dedup();
+        if msg_ids.is_empty() {
+            return;
+        }
+        self.forward_source_chat = Some(from_chat);
+        self.forward_msg_ids = msg_ids;
+        self.forward_drop_author = drop_author;
+        self.forward_search.clear();
+        self.active_modal = ActiveModal::ForwardPicker;
+    }
+
+    fn execute_forward(&mut self, to_chat: ChatSummary) {
+        let Some(from_chat) = self.forward_source_chat.take() else {
+            return;
+        };
+        let msg_ids = std::mem::take(&mut self.forward_msg_ids);
+        let drop_author = self.forward_drop_author;
+        self.selected_msg_ids.clear();
+        self.active_modal = ActiveModal::None;
+        if msg_ids.is_empty() {
+            return;
+        }
+
+        if matches!(self.auth_stage, AuthStage::Authorized { .. }) {
+            let _ = self.cmd_tx.send(BackendCommand::ForwardMessages {
+                from_chat,
+                to_chat,
+                msg_ids,
+                drop_author,
+            });
+        } else {
+            let source_msgs = self
+                .messages_by_chat
+                .get(&from_chat.peer_id)
+                .cloned()
+                .unwrap_or_default();
+            let mut forwarded_count = 0usize;
+            for mid in msg_ids {
+                if let Some(orig) = source_msgs.iter().find(|m| m.msg_id == mid) {
+                    self.demo_next_msg_id += 1;
+                    let mut copy = orig.clone();
+                    copy.chat_id = to_chat.peer_id;
+                    copy.msg_id = self.demo_next_msg_id;
+                    copy.sender_name = "You".into();
+                    copy.sender_id = Some(1);
+                    copy.is_outgoing = true;
+                    copy.timestamp = now_unix();
+                    copy.reply_to_msg_id = None;
+                    copy.is_deleted = false;
+                    copy.deleted_at = None;
+                    copy.edit_history.clear();
+                    copy.forwarded_from = if drop_author {
+                        None
+                    } else {
+                        Some(orig.sender_name.clone())
+                    };
+                    let _ = self
+                        .store
+                        .upsert_message(copy, self.config.ghost.save_edit_history);
+                    forwarded_count += 1;
+                }
+            }
+            self.refresh_local_state();
+            let mode = if drop_author {
+                "without author (No-Quote)"
+            } else {
+                "with attribution"
+            };
+            self.toast = Some((
+                format!(
+                    "Forwarded {forwarded_count} message(s) to '{}' {mode}.",
+                    to_chat.title
+                ),
+                false,
+            ));
+        }
+    }
+
+    fn jump_to_message(&mut self, chat_id: i64, msg_id: i32, now_sec: f64) {
+        if self.selected_chat_id != Some(chat_id) {
+            if let Some(chat) = self.chats.iter().find(|c| c.peer_id == chat_id).cloned() {
+                self.select_chat(chat);
+            }
+        }
+        self.scroll_to_msg_id = Some(msg_id);
+        self.highlight_msg = Some((msg_id, now_sec + 2.0));
+    }
+
+    fn load_older_messages(&mut self, chat: ChatSummary) {
+        if self.loading_older_chat == Some(chat.peer_id)
+            || self.exhausted_older_chats.contains(&chat.peer_id)
+        {
+            return;
+        }
+        let oldest = self
+            .messages_by_chat
+            .get(&chat.peer_id)
+            .and_then(|v| v.iter().map(|m| m.msg_id).min())
+            .unwrap_or(0);
+        if oldest <= 1 {
+            self.exhausted_older_chats.insert(chat.peer_id);
+            return;
+        }
+        if matches!(self.auth_stage, AuthStage::Authorized { .. }) {
+            self.loading_older_chat = Some(chat.peer_id);
+            let _ = self.cmd_tx.send(BackendCommand::LoadOlderMessages {
+                chat,
+                offset_id: oldest,
+            });
+        } else {
+            self.exhausted_older_chats.insert(chat.peer_id);
+            self.toast = Some(("All local messages are loaded.".into(), false));
         }
     }
 
@@ -875,9 +1154,11 @@ impl OnRustGramApp {
                 text_preview: snippet,
             });
         } else {
-            let _ = self
-                .store
-                .set_chat_pinned_message(chat.peer_id, Some(snippet));
+            let _ = self.store.set_chat_pinned_message_with_id(
+                chat.peer_id,
+                Some(msg_id),
+                Some(snippet),
+            );
             self.refresh_local_state();
             self.toast = Some((format!("Pinned message #{msg_id}."), false));
         }
@@ -1505,18 +1786,38 @@ impl OnRustGramApp {
             title_color,
         );
 
-        // Second line: optional blue sender prefix + preview
+        // Second line: red Draft prefix (if unsent draft exists), otherwise optional blue sender prefix + preview
         let mut preview_x = rect.left() + 68.0;
-        if let Some(prefix) = &chat.last_sender_prefix {
-            let ptxt = format!("{prefix}: ");
+        let active_preview_text: &str;
+        if let Some(draft) = chat.draft_text.as_deref().filter(|d| !d.trim().is_empty()) {
+            let tr_local = strings(self.config.language);
+            let ptxt = format!("{} ", tr_local.draft_prefix);
             let galley = painter.layout_no_wrap(
-                ptxt.clone(),
+                ptxt,
                 FontId::proportional(12.5),
-                if selected { Color32::WHITE } else { pal.accent },
+                if selected {
+                    Color32::from_rgb(255, 200, 205)
+                } else {
+                    Color32::from_rgb(239, 91, 91)
+                },
             );
             let pw = galley.size().x;
             painter.galley(pos2(preview_x, rect.top() + 35.0), galley, Color32::WHITE);
             preview_x += pw;
+            active_preview_text = draft;
+        } else {
+            if let Some(prefix) = &chat.last_sender_prefix {
+                let ptxt = format!("{prefix}: ");
+                let galley = painter.layout_no_wrap(
+                    ptxt,
+                    FontId::proportional(12.5),
+                    if selected { Color32::WHITE } else { pal.accent },
+                );
+                let pw = galley.size().x;
+                painter.galley(pos2(preview_x, rect.top() + 35.0), galley, Color32::WHITE);
+                preview_x += pw;
+            }
+            active_preview_text = &chat.last_message_preview;
         }
 
         let preview_avail = (rect.right() - 56.0 - preview_x).max(40.0);
@@ -1524,7 +1825,7 @@ impl OnRustGramApp {
         painter.text(
             pos2(preview_x, rect.top() + 35.0),
             Align2::LEFT_TOP,
-            truncate_str(&chat.last_message_preview, preview_max),
+            truncate_str(active_preview_text, preview_max),
             FontId::proportional(12.5),
             sub_color,
         );
@@ -1664,19 +1965,43 @@ impl OnRustGramApp {
                                         .strong()
                                         .color(pal.text_primary),
                                 );
-                                let base_sub = match (active_chat.kind, active_chat.member_count) {
-                                    (ChatKind::Group, Some(n)) => {
-                                        format!("{n} {}", tr.members_suffix)
+                                // Check live incoming typing indicator (auto-expires after 6s)
+                                let now_f = now_unix() as f64;
+                                let typing_text = self
+                                    .typing_indicators
+                                    .get(&active_chat.peer_id)
+                                    .and_then(|(who, act, exp)| {
+                                        if *exp > now_f {
+                                            if who.is_empty() {
+                                                Some(act.clone())
+                                            } else {
+                                                Some(format!("{who} is {act}"))
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    });
+                                let chat_ghost_on = self
+                                    .config
+                                    .ghost
+                                    .is_ghost_active_for(active_chat.peer_id);
+                                let base_sub = if let Some(ref typing) = typing_text {
+                                    typing.clone()
+                                } else {
+                                    match (active_chat.kind, active_chat.member_count) {
+                                        (ChatKind::Group, Some(n)) => {
+                                            format!("{n} {}", tr.members_suffix)
+                                        }
+                                        (ChatKind::Channel, Some(n)) => {
+                                            format!("{n} {}", tr.subscribers_suffix)
+                                        }
+                                        _ if chat_ghost_on => tr.ghost_offline.to_string(),
+                                        _ => tr.online.to_string(),
                                     }
-                                    (ChatKind::Channel, Some(n)) => {
-                                        format!("{n} {}", tr.subscribers_suffix)
-                                    }
-                                    _ if self.config.ghost.ghost_mode => {
-                                        tr.ghost_offline.to_string()
-                                    }
-                                    _ => tr.online.to_string(),
                                 };
-                                let sub = if active_chat.deleted_count > 0
+                                let sub = if typing_text.is_some() {
+                                    base_sub
+                                } else if active_chat.deleted_count > 0
                                     || active_chat.edited_count > 0
                                 {
                                     format!(
@@ -1690,8 +2015,9 @@ impl OnRustGramApp {
                                     RichText::new(sub)
                                         .size(12.0)
                                         .color(
-                                            if active_chat.kind == ChatKind::User
-                                                && self.config.ghost.ghost_mode
+                                            if typing_text.is_some()
+                                                || (active_chat.kind == ChatKind::User
+                                                    && chat_ghost_on)
                                             {
                                                 pal.accent
                                             } else {
@@ -1713,6 +2039,61 @@ impl OnRustGramApp {
                                 .clicked()
                                 {
                                     self.export_chat(active_chat.peer_id);
+                                }
+
+                                // Per-chat Ghost Mode override toggle
+                                if self.config.ghost.ghost_mode {
+                                    let ghost_for_chat = self
+                                        .config
+                                        .ghost
+                                        .is_ghost_active_for(active_chat.peer_id);
+                                    let g_tip = if ghost_for_chat {
+                                        "Ghost Mode ACTIVE for this chat (click to allow normal read receipts here)"
+                                    } else {
+                                        "Ghost Mode BYPASSED for this chat (click to re-enable Ghost Mode here)"
+                                    };
+                                    if icon_button(
+                                        ui,
+                                        Icon::Ghost,
+                                        28.0,
+                                        if ghost_for_chat {
+                                            pal.accent
+                                        } else {
+                                            Color32::from_rgb(245, 185, 66)
+                                        },
+                                        pal.text_primary,
+                                    )
+                                    .on_hover_text(g_tip)
+                                    .clicked()
+                                    {
+                                        if ghost_for_chat {
+                                            self.config
+                                                .ghost
+                                                .per_chat_ghost_disabled
+                                                .insert(active_chat.peer_id);
+                                            self.toast = Some((
+                                                format!(
+                                                    "Ghost Mode bypassed for '{}' (normal read receipts).",
+                                                    active_chat.title
+                                                ),
+                                                false,
+                                            ));
+                                        } else {
+                                            self.config
+                                                .ghost
+                                                .per_chat_ghost_disabled
+                                                .remove(&active_chat.peer_id);
+                                            self.toast = Some((
+                                                format!(
+                                                    "Ghost Mode re-enabled for '{}'.",
+                                                    active_chat.title
+                                                ),
+                                                false,
+                                            ));
+                                        }
+                                        let ctx_c = ui.ctx().clone();
+                                        self.persist_config(&ctx_c);
+                                    }
                                 }
 
                                 // Archive / Unarchive chat icon button
@@ -1844,8 +2225,80 @@ impl OnRustGramApp {
                         }
                     });
 
-                // Screenshot 1: Pinned Message Banner directly beneath the chat header!
+                // Multi-Select Action Bar (Forward / Forward No-Quote / Copy / Delete / Cancel)
+                if !self.selected_msg_ids.is_empty() {
+                    let count = self.selected_msg_ids.len();
+                    egui::Panel::top("tg_multiselect_bar")
+                        .show_separator_line(false)
+                        .frame(
+                            Frame::new()
+                                .fill(pal.active_row)
+                                .inner_margin(Margin::symmetric(16, 7)),
+                        )
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("{count} selected"))
+                                        .size(13.0)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                );
+                                ui.add_space(12.0);
+                                if ui.small_button(tr.forward_message).clicked() {
+                                    let ids: Vec<i32> =
+                                        self.selected_msg_ids.iter().copied().collect();
+                                    self.open_forward_picker(active_chat.clone(), ids, false);
+                                }
+                                if ui.small_button(tr.forward_no_quote).clicked() {
+                                    let ids: Vec<i32> =
+                                        self.selected_msg_ids.iter().copied().collect();
+                                    self.open_forward_picker(active_chat.clone(), ids, true);
+                                }
+                                if ui.small_button(tr.copy).clicked() {
+                                    if let Some(list) =
+                                        self.messages_by_chat.get(&active_chat.peer_id)
+                                    {
+                                        let combined = list
+                                            .iter()
+                                            .filter(|m| self.selected_msg_ids.contains(&m.msg_id))
+                                            .map(|m| format!("{}: {}", m.sender_name, m.text))
+                                            .collect::<Vec<_>>()
+                                            .join("\n");
+                                        ui.ctx().copy_text(combined);
+                                        self.toast = Some((
+                                            format!("Copied {count} selected message(s)."),
+                                            false,
+                                        ));
+                                    }
+                                    self.selected_msg_ids.clear();
+                                }
+                                if ui
+                                    .small_button(
+                                        RichText::new(tr.delete_message)
+                                            .color(Color32::from_rgb(255, 160, 165)),
+                                    )
+                                    .clicked()
+                                {
+                                    let ids: Vec<i32> =
+                                        self.selected_msg_ids.iter().copied().collect();
+                                    for mid in ids {
+                                        self.delete_message(active_chat.clone(), mid);
+                                    }
+                                    self.selected_msg_ids.clear();
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button(tr.cancel_btn).clicked() {
+                                        self.selected_msg_ids.clear();
+                                    }
+                                });
+                            });
+                        });
+                }
+
+                // Screenshot 1: Clickable Pinned Message Banner directly beneath the chat header!
                 if let Some(pinned_text) = active_chat.pinned_message.as_deref() {
+                    let pin_target_id = active_chat.pinned_message_id;
+                    let mut jump_to_pinned = false;
                     egui::Panel::top("tg_pinned_banner")
                         .show_separator_line(false)
                         .frame(
@@ -1855,44 +2308,59 @@ impl OnRustGramApp {
                                 .stroke(Stroke::new(1.0, pal.hairline)),
                         )
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                // Vertical #5EB5F7 accent bar
-                                let (bar_rect, _) = ui.allocate_exact_size(
-                                    Vec2::new(2.5, 30.0),
-                                    Sense::hover(),
-                                );
-                                ui.painter().rect_filled(
-                                    bar_rect,
-                                    CornerRadius::same(1),
-                                    pal.accent,
-                                );
-                                ui.add_space(8.0);
-                                let avail_chars =
-                                    ((ui.available_width() - 48.0) / 6.7).clamp(24.0, 120.0)
-                                        as usize;
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 1.0;
-                                    ui.label(
-                                        RichText::new(tr.pinned_message)
-                                            .size(11.8)
-                                            .strong()
-                                            .color(pal.accent),
-                                    );
-                                    ui.label(
-                                        RichText::new(truncate_str(pinned_text, avail_chars))
-                                            .size(12.2)
-                                            .color(pal.text_primary),
-                                    );
-                                });
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let (pr, _) = ui.allocate_exact_size(
-                                        Vec2::splat(16.0),
+                            let row_resp = ui
+                                .horizontal(|ui| {
+                                    // Vertical #5EB5F7 accent bar
+                                    let (bar_rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(2.5, 30.0),
                                         Sense::hover(),
                                     );
-                                    paint_icon(ui.painter(), pr, Icon::Pin, pal.icon_muted);
-                                });
-                            });
+                                    ui.painter().rect_filled(
+                                        bar_rect,
+                                        CornerRadius::same(1),
+                                        pal.accent,
+                                    );
+                                    ui.add_space(8.0);
+                                    let avail_chars = ((ui.available_width() - 48.0) / 6.7)
+                                        .clamp(24.0, 120.0)
+                                        as usize;
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 1.0;
+                                        ui.label(
+                                            RichText::new(tr.pinned_message)
+                                                .size(11.8)
+                                                .strong()
+                                                .color(pal.accent),
+                                        );
+                                        ui.label(
+                                            RichText::new(truncate_str(pinned_text, avail_chars))
+                                                .size(12.2)
+                                                .color(pal.text_primary),
+                                        );
+                                    });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let (pr, _) = ui.allocate_exact_size(
+                                            Vec2::splat(16.0),
+                                            Sense::hover(),
+                                        );
+                                        paint_icon(ui.painter(), pr, Icon::Pin, pal.icon_muted);
+                                    });
+                                })
+                                .response
+                                .interact(Sense::click());
+                            if row_resp
+                                .on_hover_text("Click to jump to pinned message")
+                                .clicked()
+                            {
+                                jump_to_pinned = true;
+                            }
                         });
+                    if jump_to_pinned {
+                        if let Some(pid) = pin_target_id {
+                            let now_sec = ui.input(|i| i.time);
+                            self.jump_to_message(active_chat.peer_id, pid, now_sec);
+                        }
+                    }
                 }
 
                 // Handle Drag & Drop files onto the active chat window
@@ -2120,7 +2588,11 @@ impl OnRustGramApp {
                                 "Edit message..."
                             } else if !self.pending_attachments.is_empty() {
                                 "Add a caption..."
-                            } else if self.config.ghost.suppress_typing() {
+                            } else if self
+                                .config
+                                .ghost
+                                .suppress_typing_for(active_chat.peer_id)
+                            {
                                 tr.write_message_ghost
                             } else {
                                 tr.message_placeholder
@@ -2132,6 +2604,21 @@ impl OnRustGramApp {
                                     .hint_text(RichText::new(hint).color(pal.text_secondary))
                                     .desired_width(input_w),
                             );
+                            if resp.changed() && self.editing_msg.is_none() {
+                                let draft_opt = if self.composer_text.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(self.composer_text.clone())
+                                };
+                                let _ = self
+                                    .store
+                                    .set_chat_draft(active_chat.peer_id, draft_opt.clone());
+                                if let Some(c) =
+                                    self.chats.iter_mut().find(|c| c.peer_id == active_chat.peer_id)
+                                {
+                                    c.draft_text = draft_opt;
+                                }
+                            }
                             let enter =
                                 resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                             if icon_button(
@@ -2202,6 +2689,25 @@ impl OnRustGramApp {
                 let mut pending_open_path: Option<String> = None;
                 let mut pending_lightbox: Option<(String, String)> = None;
                 let mut pending_text_view: Option<(String, String)> = None;
+                let mut pending_jump_id: Option<i32> = None;
+                let mut pending_reaction: Option<(i32, String, bool)> = None;
+                let mut pending_poll_vote: Option<(i32, Vec<u8>)> = None;
+                let mut pending_forward: Option<(Vec<i32>, bool)> = None;
+                let mut pending_load_older = false;
+                let mut pending_open_url: Option<String> = None;
+                let mut consumed_scroll_target = false;
+                let multi_select_active = !self.selected_msg_ids.is_empty();
+                let now_ui_sec = ui.input(|i| i.time);
+                let active_highlight_id = self.highlight_msg.and_then(|(id, exp)| {
+                    if now_ui_sec < exp {
+                        Some(id)
+                    } else {
+                        None
+                    }
+                });
+                if active_highlight_id.is_some() {
+                    ui.ctx().request_repaint();
+                }
 
                 egui::CentralPanel::default()
                     .frame(
@@ -2213,27 +2719,207 @@ impl OnRustGramApp {
                         let canvas_rect = ui.available_rect_before_wrap();
                         let ctx_for_imgs = ui.ctx().clone();
 
-                        ScrollArea::vertical()
+                        let scroll_out = ScrollArea::vertical()
                             .id_salt(("tg_msgs", active_chat.peer_id))
-                            .stick_to_bottom(true)
+                            .stick_to_bottom(self.scroll_to_msg_id.is_none())
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 let max_w = (ui.available_width() * 0.66).clamp(240.0, 560.0);
-                                for msg in &visible {
+
+                                // Top scroll-up history pagination header
+                                if !self.exhausted_older_chats.contains(&active_chat.peer_id)
+                                    && !visible.is_empty()
+                                {
+                                    ui.vertical_centered(|ui| {
+                                        if self.loading_older_chat == Some(active_chat.peer_id) {
+                                            ui.horizontal(|ui| {
+                                                ui.spinner();
+                                                ui.label(
+                                                    RichText::new("Loading older history...")
+                                                        .size(11.5)
+                                                        .color(pal.text_secondary),
+                                                );
+                                            });
+                                        } else if ui
+                                            .small_button(
+                                                RichText::new(format!("↑ {}", tr.load_older))
+                                                    .size(11.5)
+                                                    .color(pal.accent),
+                                            )
+                                            .clicked()
+                                        {
+                                            pending_load_older = true;
+                                        }
+                                    });
+                                    ui.add_space(6.0);
+                                }
+
+                                let mut v_idx = 0usize;
+                                while v_idx < visible.len() {
+                                    // Check for Media Album grouping (2+ consecutive local image messages sharing grouped_id)
+                                    if let Some(gid) = visible[v_idx].grouped_id {
+                                        if visible[v_idx].attachment_is_image
+                                            && visible[v_idx].attachment_path.is_some()
+                                        {
+                                            let mut end = v_idx + 1;
+                                            while end < visible.len()
+                                                && visible[end].grouped_id == Some(gid)
+                                                && visible[end].attachment_is_image
+                                                && visible[end].attachment_path.is_some()
+                                            {
+                                                end += 1;
+                                            }
+                                            if end - v_idx >= 2 {
+                                                let album_slice = &visible[v_idx..end];
+                                                let first = &album_slice[0];
+                                                let album_align = if first.is_outgoing {
+                                                    Align::Max
+                                                } else {
+                                                    Align::Min
+                                                };
+                                                let album_fill = if first.is_outgoing {
+                                                    pal.bubble_out
+                                                } else {
+                                                    pal.bubble_in
+                                                };
+                                                let mut tex_items: Vec<(String, String, egui::TextureHandle)> =
+                                                    Vec::new();
+                                                for m in album_slice {
+                                                    if let Some(p) = &m.attachment_path {
+                                                        if let Some(t) = self
+                                                            .get_or_load_image_texture(
+                                                                &ctx_for_imgs,
+                                                                p,
+                                                            )
+                                                        {
+                                                            tex_items.push((
+                                                                p.clone(),
+                                                                m.text.clone(),
+                                                                t,
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                                ui.with_layout(
+                                                    Layout::top_down(album_align),
+                                                    |ui| {
+                                                        Frame::new()
+                                                            .fill(album_fill)
+                                                            .corner_radius(CornerRadius::same(12))
+                                                            .inner_margin(Margin::same(8))
+                                                            .show(ui, |ui| {
+                                                                ui.set_max_width(max_w);
+                                                                ui.with_layout(
+                                                                    Layout::top_down(Align::Min),
+                                                                    |ui| {
+                                                                        if !first.is_outgoing
+                                                                            && is_group
+                                                                        {
+                                                                            ui.label(
+                                                                                RichText::new(
+                                                                                    &first.sender_name,
+                                                                                )
+                                                                                .size(12.5)
+                                                                                .strong()
+                                                                                .color(
+                                                                                    sender_color_for(
+                                                                                        &first.sender_name,
+                                                                                    ),
+                                                                                ),
+                                                                            );
+                                                                        }
+                                                                        let tile_w =
+                                                                            ((max_w - 28.0) / 2.0)
+                                                                                .clamp(110.0, 210.0);
+                                                                        for row_chunk in
+                                                                            tex_items.chunks(2)
+                                                                        {
+                                                                            ui.horizontal(|ui| {
+                                                                                ui.spacing_mut()
+                                                                                    .item_spacing =
+                                                                                    Vec2::splat(4.0);
+                                                                                for (p, cap, tex) in
+                                                                                    row_chunk
+                                                                                {
+                                                                                    let img_r = ui.add(
+                                                                                        egui::Image::from_texture(tex)
+                                                                                            .fit_to_exact_size(Vec2::new(tile_w, 130.0))
+                                                                                            .corner_radius(CornerRadius::same(6))
+                                                                                            .sense(Sense::click()),
+                                                                                    );
+                                                                                    if img_r
+                                                                                        .on_hover_text("Click to zoom in Lightbox")
+                                                                                        .clicked()
+                                                                                    {
+                                                                                        pending_lightbox = Some((
+                                                                                            p.clone(),
+                                                                                            cap.clone(),
+                                                                                        ));
+                                                                                    }
+                                                                                }
+                                                                            });
+                                                                            ui.add_space(4.0);
+                                                                        }
+                                                                        let caption = album_slice
+                                                                            .iter()
+                                                                            .find(|m| !m.text.is_empty())
+                                                                            .map(|m| m.text.as_str())
+                                                                            .unwrap_or("");
+                                                                        if !caption.is_empty() {
+                                                                            ui.label(
+                                                                                RichText::new(caption)
+                                                                                    .size(13.2)
+                                                                                    .color(pal.text_primary),
+                                                                            );
+                                                                        }
+                                                                        ui.label(
+                                                                            RichText::new(format!(
+                                                                                "Album ({} photos) · {}",
+                                                                                album_slice.len(),
+                                                                                format_time_short(first.timestamp)
+                                                                            ))
+                                                                            .size(10.2)
+                                                                            .color(pal.text_secondary),
+                                                                        );
+                                                                    },
+                                                                );
+                                                            });
+                                                    },
+                                                );
+                                                ui.add_space(6.0);
+                                                v_idx = end;
+                                                continue;
+                                            }
+                                        }
+                                    }
+
+                                    let msg = &visible[v_idx];
+                                    v_idx += 1;
+
                                     let align = if msg.is_outgoing {
                                         Align::Max
                                     } else {
                                         Align::Min
                                     };
-                                    let fill = if msg.is_deleted {
+                                    let is_selected_msg =
+                                        self.selected_msg_ids.contains(&msg.msg_id);
+                                    let is_highlighted =
+                                        active_highlight_id == Some(msg.msg_id);
+                                    let fill = if is_selected_msg {
+                                        Color32::from_rgb(56, 102, 148)
+                                    } else if msg.is_deleted {
                                         pal.bubble_deleted
                                     } else if msg.is_outgoing {
                                         pal.bubble_out
                                     } else {
                                         pal.bubble_in
                                     };
-                                    let stroke = if msg.is_deleted {
+                                    let stroke = if is_highlighted {
+                                        Stroke::new(2.0, pal.accent)
+                                    } else if msg.is_deleted {
                                         Stroke::new(1.0, Color32::from_rgb(218, 72, 92))
+                                    } else if is_selected_msg {
+                                        Stroke::new(1.5, pal.accent)
                                     } else {
                                         Stroke::NONE
                                     };
@@ -2267,6 +2953,31 @@ impl OnRustGramApp {
                                                 ui.with_layout(
                                                     Layout::top_down(Align::Min),
                                                     |ui| {
+                                                        // Optional Multi-Select indicator header
+                                                        if multi_select_active {
+                                                            let mut checked = is_selected_msg;
+                                                            if ui
+                                                                .checkbox(
+                                                                    &mut checked,
+                                                                    RichText::new(format!(
+                                                                        "#{}",
+                                                                        msg.msg_id
+                                                                    ))
+                                                                    .size(10.5)
+                                                                    .color(pal.text_secondary),
+                                                                )
+                                                                .changed()
+                                                            {
+                                                                if checked {
+                                                                    self.selected_msg_ids
+                                                                        .insert(msg.msg_id);
+                                                                } else {
+                                                                    self.selected_msg_ids
+                                                                        .remove(&msg.msg_id);
+                                                                }
+                                                            }
+                                                        }
+
                                                         // Colored sender name for incoming group messages (Screenshot 1)
                                                         if !msg.is_outgoing && is_group {
                                                             ui.label(
@@ -2277,7 +2988,20 @@ impl OnRustGramApp {
                                                             );
                                                         }
 
-                                                        // Quoted reply block with vertical #5EB5F7 left bar (Screenshot 1)
+                                                        // Forwarded from attribution header
+                                                        if let Some(fwd) = &msg.forwarded_from {
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "↪ {} {fwd}",
+                                                                    tr.forwarded_from_label
+                                                                ))
+                                                                .size(11.5)
+                                                                .italics()
+                                                                .color(pal.accent),
+                                                            );
+                                                        }
+
+                                                        // Clickable Quoted reply block with vertical #5EB5F7 left bar
                                                         if let Some(reply_id) = msg.reply_to_msg_id {
                                                             let (r_author, r_text) = reply_lookup
                                                                 .get(&reply_id)
@@ -2299,7 +3023,7 @@ impl OnRustGramApp {
                                                                     94, 181, 247, 20,
                                                                 )
                                                             };
-                                                            Frame::new()
+                                                            let q_resp = Frame::new()
                                                                 .fill(quote_bg)
                                                                 .corner_radius(CornerRadius::same(5))
                                                                 .inner_margin(Margin::symmetric(8, 4))
@@ -2346,7 +3070,15 @@ impl OnRustGramApp {
                                                                             }
                                                                         });
                                                                     });
-                                                                });
+                                                                })
+                                                                .response
+                                                                .interact(Sense::click());
+                                                            if q_resp
+                                                                .on_hover_text("Click to jump to replied message")
+                                                                .clicked()
+                                                            {
+                                                                pending_jump_id = Some(reply_id);
+                                                            }
                                                             ui.add_space(3.0);
                                                         }
 
@@ -2623,17 +3355,405 @@ impl OnRustGramApp {
                                                         }
 
                                                         if !msg.text.is_empty() {
-                                                            ui.add(
-                                                                egui::Label::new(
-                                                                    RichText::new(&msg.text)
-                                                                        .size(13.6)
-                                                                        .color(pal.text_primary),
-                                                                )
-                                                                .wrap(),
+                                                            let spoilers_revealed = self
+                                                                .revealed_spoilers
+                                                                .contains(&key);
+                                                            let (job, has_spoiler) =
+                                                                build_rich_layout_job(
+                                                                    &msg.text,
+                                                                    &msg.entities,
+                                                                    13.6,
+                                                                    pal.text_primary,
+                                                                    pal.accent,
+                                                                    pal.chat_canvas,
+                                                                    pal.search_fill,
+                                                                    spoilers_revealed,
+                                                                    (max_w - 24.0).max(180.0),
+                                                                );
+                                                            let lbl_resp = ui.add(
+                                                                egui::Label::new(job)
+                                                                    .wrap()
+                                                                    .sense(Sense::click()),
                                                             );
+                                                            if has_spoiler {
+                                                                let tip = if spoilers_revealed {
+                                                                    "Click to hide spoiler"
+                                                                } else {
+                                                                    "Click to reveal spoiler"
+                                                                };
+                                                                if lbl_resp
+                                                                    .on_hover_text(tip)
+                                                                    .clicked()
+                                                                {
+                                                                    if spoilers_revealed {
+                                                                        self.revealed_spoilers
+                                                                            .remove(&key);
+                                                                    } else {
+                                                                        self.revealed_spoilers
+                                                                            .insert(key);
+                                                                    }
+                                                                }
+                                                            }
+
+                                                            // Fenced code blocks with language badge + Copy Code button
+                                                            let code_blocks = extract_code_blocks(
+                                                                &msg.text,
+                                                                &msg.entities,
+                                                            );
+                                                            for cb in code_blocks {
+                                                                ui.add_space(4.0);
+                                                                Frame::new()
+                                                                    .fill(pal.chat_canvas)
+                                                                    .stroke(Stroke::new(
+                                                                        1.0,
+                                                                        pal.search_fill,
+                                                                    ))
+                                                                    .corner_radius(
+                                                                        CornerRadius::same(7),
+                                                                    )
+                                                                    .inner_margin(Margin::symmetric(
+                                                                        8, 6,
+                                                                    ))
+                                                                    .show(ui, |ui| {
+                                                                        ui.horizontal(|ui| {
+                                                                            let lang_lbl = if cb
+                                                                                .language
+                                                                                .is_empty()
+                                                                            {
+                                                                                "code"
+                                                                            } else {
+                                                                                cb.language.as_str()
+                                                                            };
+                                                                            ui.label(
+                                                                                RichText::new(
+                                                                                    lang_lbl,
+                                                                                )
+                                                                                .size(10.5)
+                                                                                .strong()
+                                                                                .color(pal.accent),
+                                                                            );
+                                                                            ui.with_layout(
+                                                                                Layout::right_to_left(
+                                                                                    Align::Center,
+                                                                                ),
+                                                                                |ui| {
+                                                                                    if ui
+                                                                                        .small_button(
+                                                                                            "Copy Code",
+                                                                                        )
+                                                                                        .clicked()
+                                                                                    {
+                                                                                        ui.ctx()
+                                                                                            .copy_text(
+                                                                                                cb.code
+                                                                                                    .clone(),
+                                                                                            );
+                                                                                    }
+                                                                                },
+                                                                            );
+                                                                        });
+                                                                        ui.add(
+                                                                            egui::Label::new(
+                                                                                RichText::new(
+                                                                                    &cb.code,
+                                                                                )
+                                                                                .font(
+                                                                                    FontId::monospace(
+                                                                                        11.5,
+                                                                                    ),
+                                                                                )
+                                                                                .color(
+                                                                                    Color32::from_rgb(
+                                                                                        180, 226,
+                                                                                        255,
+                                                                                    ),
+                                                                                ),
+                                                                            )
+                                                                            .wrap(),
+                                                                        );
+                                                                    });
+                                                            }
+
+                                                            // Clickable URL action chips when URLs exist in text (and no WebPage card duplicates them)
+                                                            if msg.webpage.is_none() {
+                                                                let urls = extract_urls(
+                                                                    &msg.text,
+                                                                    &msg.entities,
+                                                                );
+                                                                if !urls.is_empty() {
+                                                                    ui.add_space(3.0);
+                                                                    ui.horizontal_wrapped(|ui| {
+                                                                        for (lbl, href) in
+                                                                            urls.into_iter().take(3)
+                                                                        {
+                                                                            if ui
+                                                                                .small_button(
+                                                                                    RichText::new(format!(
+                                                                                        "🔗 {}",
+                                                                                        truncate_str(&lbl, 34)
+                                                                                    ))
+                                                                                    .size(11.0)
+                                                                                    .color(pal.accent),
+                                                                                )
+                                                                                .clicked()
+                                                                            {
+                                                                                pending_open_url =
+                                                                                    Some(href);
+                                                                            }
+                                                                        }
+                                                                    });
+                                                                }
+                                                            }
                                                         }
 
-                                                        // Expanded edit history inside bubble
+                                                        // Rich Link Preview Card (Media::WebPage)
+                                                        if let Some(wp) = &msg.webpage {
+                                                            ui.add_space(5.0);
+                                                            let wp_resp = Frame::new()
+                                                                .fill(Color32::from_rgba_unmultiplied(
+                                                                    94, 181, 247, 18,
+                                                                ))
+                                                                .corner_radius(CornerRadius::same(7))
+                                                                .inner_margin(Margin::symmetric(8, 6))
+                                                                .show(ui, |ui| {
+                                                                    ui.horizontal(|ui| {
+                                                                        let (bar, _) = ui
+                                                                            .allocate_exact_size(
+                                                                                Vec2::new(2.5, 44.0),
+                                                                                Sense::hover(),
+                                                                            );
+                                                                        ui.painter().rect_filled(
+                                                                            bar,
+                                                                            CornerRadius::same(1),
+                                                                            pal.accent,
+                                                                        );
+                                                                        ui.add_space(6.0);
+                                                                        ui.vertical(|ui| {
+                                                                            ui.spacing_mut()
+                                                                                .item_spacing
+                                                                                .y = 1.5;
+                                                                            if let Some(site) =
+                                                                                &wp.site_name
+                                                                            {
+                                                                                ui.label(
+                                                                                    RichText::new(
+                                                                                        site,
+                                                                                    )
+                                                                                    .size(11.2)
+                                                                                    .strong()
+                                                                                    .color(
+                                                                                        pal.accent,
+                                                                                    ),
+                                                                                );
+                                                                            }
+                                                                            if let Some(title) =
+                                                                                &wp.title
+                                                                            {
+                                                                                ui.add(
+                                                                                    egui::Label::new(
+                                                                                        RichText::new(title)
+                                                                                            .size(12.2)
+                                                                                            .strong()
+                                                                                            .color(pal.text_primary),
+                                                                                    )
+                                                                                    .wrap(),
+                                                                                );
+                                                                            }
+                                                                            if let Some(desc) =
+                                                                                &wp.description
+                                                                            {
+                                                                                ui.add(
+                                                                                    egui::Label::new(
+                                                                                        RichText::new(
+                                                                                            truncate_str(desc, 140),
+                                                                                        )
+                                                                                        .size(11.4)
+                                                                                        .color(pal.text_secondary),
+                                                                                    )
+                                                                                    .wrap(),
+                                                                                );
+                                                                            }
+                                                                        });
+                                                                    });
+                                                                })
+                                                                .response
+                                                                .interact(Sense::click());
+                                                            if wp_resp
+                                                                .on_hover_text(format!(
+                                                                    "Open {}",
+                                                                    wp.url
+                                                                ))
+                                                                .clicked()
+                                                            {
+                                                                pending_open_url =
+                                                                    Some(wp.url.clone());
+                                                            }
+                                                        }
+
+                                                        // Interactive Poll Card (Media::Poll)
+                                                        if let Some(poll) = &msg.poll {
+                                                            ui.add_space(4.0);
+                                                            Frame::new()
+                                                                .fill(pal.chat_canvas)
+                                                                .stroke(Stroke::new(
+                                                                    1.0,
+                                                                    pal.search_fill,
+                                                                ))
+                                                                .corner_radius(CornerRadius::same(9))
+                                                                .inner_margin(Margin::symmetric(
+                                                                    10, 8,
+                                                                ))
+                                                                .show(ui, |ui| {
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            RichText::new(
+                                                                                &poll.question,
+                                                                            )
+                                                                            .size(13.2)
+                                                                            .strong()
+                                                                            .color(pal.text_primary),
+                                                                        )
+                                                                        .wrap(),
+                                                                    );
+                                                                    let pkind = if poll.closed {
+                                                                        "Final results"
+                                                                    } else if poll.quiz {
+                                                                        "Quiz"
+                                                                    } else if poll.multiple_choice {
+                                                                        "Multiple choice poll"
+                                                                    } else {
+                                                                        "Anonymous poll"
+                                                                    };
+                                                                    ui.label(
+                                                                        RichText::new(format!(
+                                                                            "{pkind} · {} votes",
+                                                                            poll.total_voters
+                                                                        ))
+                                                                        .size(11.0)
+                                                                        .color(pal.text_secondary),
+                                                                    );
+                                                                    ui.add_space(6.0);
+                                                                    let any_voted = poll
+                                                                        .options
+                                                                        .iter()
+                                                                        .any(|o| o.chosen)
+                                                                        || poll.closed;
+                                                                    for opt in &poll.options {
+                                                                        let frac = if poll
+                                                                            .total_voters
+                                                                            > 0
+                                                                        {
+                                                                            (opt.voters as f32
+                                                                                / poll.total_voters
+                                                                                    as f32)
+                                                                                .clamp(0.0, 1.0)
+                                                                        } else {
+                                                                            0.0
+                                                                        };
+                                                                        let pct =
+                                                                            (frac * 100.0).round()
+                                                                                as i32;
+                                                                        let row_w =
+                                                                            (max_w - 48.0).max(180.0);
+                                                                        let (bar_r, bar_resp) = ui
+                                                                            .allocate_exact_size(
+                                                                                Vec2::new(
+                                                                                    row_w, 28.0,
+                                                                                ),
+                                                                                Sense::click(),
+                                                                            );
+                                                                        let bg_c = if opt.chosen {
+                                                                            Color32::from_rgba_unmultiplied(
+                                                                                82, 136, 193, 60,
+                                                                            )
+                                                                        } else if bar_resp.hovered()
+                                                                        {
+                                                                            pal.hover_row
+                                                                        } else {
+                                                                            pal.search_fill
+                                                                        };
+                                                                        ui.painter().rect_filled(
+                                                                            bar_r,
+                                                                            CornerRadius::same(6),
+                                                                            bg_c,
+                                                                        );
+                                                                        if any_voted && frac > 0.0 {
+                                                                            let fill_r = Rect::from_min_size(
+                                                                                bar_r.min,
+                                                                                Vec2::new(
+                                                                                    bar_r.width() * frac,
+                                                                                    bar_r.height(),
+                                                                                ),
+                                                                            );
+                                                                            let fill_col =
+                                                                                if opt.chosen {
+                                                                                    Color32::from_rgba_unmultiplied(
+                                                                                        94, 181, 247, 85,
+                                                                                    )
+                                                                                } else {
+                                                                                    Color32::from_rgba_unmultiplied(
+                                                                                        127, 145, 164, 55,
+                                                                                    )
+                                                                                };
+                                                                            ui.painter().rect_filled(
+                                                                                fill_r,
+                                                                                CornerRadius::same(6),
+                                                                                fill_col,
+                                                                            );
+                                                                        }
+                                                                        let prefix = if opt.chosen {
+                                                                            "✓ "
+                                                                        } else {
+                                                                            "○ "
+                                                                        };
+                                                                        ui.painter().text(
+                                                                            pos2(
+                                                                                bar_r.left() + 8.0,
+                                                                                bar_r.center().y,
+                                                                            ),
+                                                                            Align2::LEFT_CENTER,
+                                                                            format!(
+                                                                                "{prefix}{}",
+                                                                                truncate_str(
+                                                                                    &opt.text, 34
+                                                                                )
+                                                                            ),
+                                                                            FontId::proportional(
+                                                                                12.0,
+                                                                            ),
+                                                                            pal.text_primary,
+                                                                        );
+                                                                        if any_voted {
+                                                                            ui.painter().text(
+                                                                                pos2(
+                                                                                    bar_r.right()
+                                                                                        - 8.0,
+                                                                                    bar_r.center().y,
+                                                                                ),
+                                                                                Align2::RIGHT_CENTER,
+                                                                                format!("{pct}%"),
+                                                                                FontId::proportional(
+                                                                                    11.2,
+                                                                                ),
+                                                                                pal.accent,
+                                                                            );
+                                                                        }
+                                                                        if bar_resp.clicked()
+                                                                            && !poll.closed
+                                                                        {
+                                                                            pending_poll_vote =
+                                                                                Some((
+                                                                                    msg.msg_id,
+                                                                                    opt.option_bytes
+                                                                                        .clone(),
+                                                                                ));
+                                                                        }
+                                                                        ui.add_space(4.0);
+                                                                    }
+                                                                });
+                                                        }
+
+                                                        // Visual Word-Diff Edit History inside bubble (v1 → v2 → current)
                                                         if !msg.edit_history.is_empty()
                                                             && self
                                                                 .expanded_edit_history
@@ -2646,39 +3766,117 @@ impl OnRustGramApp {
                                                                 .inner_margin(Margin::symmetric(8, 6))
                                                                 .show(ui, |ui| {
                                                                     ui.label(
-                                                                        RichText::new(
-                                                                            tr.edit_history_title,
-                                                                        )
+                                                                        RichText::new(format!(
+                                                                            "{} (Word Diff)",
+                                                                            tr.edit_history_title
+                                                                        ))
                                                                         .size(11.0)
                                                                         .strong()
                                                                         .color(Color32::from_rgb(
                                                                             245, 185, 66,
                                                                         )),
                                                                     );
+                                                                    let diff_w = (max_w - 36.0)
+                                                                        .max(180.0);
                                                                     for (i, rev) in msg
                                                                         .edit_history
                                                                         .iter()
                                                                         .enumerate()
                                                                     {
+                                                                        let next_text = msg
+                                                                            .edit_history
+                                                                            .get(i + 1)
+                                                                            .map(|r| {
+                                                                                r.previous_text
+                                                                                    .as_str()
+                                                                            })
+                                                                            .unwrap_or(
+                                                                                msg.text.as_str(),
+                                                                            );
+                                                                        ui.label(
+                                                                            RichText::new(format!(
+                                                                                "v{} → {} [{}]",
+                                                                                i + 1,
+                                                                                if i + 1
+                                                                                    < msg
+                                                                                        .edit_history
+                                                                                        .len()
+                                                                                {
+                                                                                    format!(
+                                                                                        "v{}",
+                                                                                        i + 2
+                                                                                    )
+                                                                                } else {
+                                                                                    "current"
+                                                                                        .to_string()
+                                                                                },
+                                                                                format_time_full(
+                                                                                    rev.edited_at
+                                                                                ),
+                                                                            ))
+                                                                            .size(10.5)
+                                                                            .color(
+                                                                                pal.text_secondary,
+                                                                            ),
+                                                                        );
+                                                                        let diff_job =
+                                                                            build_diff_layout_job(
+                                                                                &rev.previous_text,
+                                                                                next_text,
+                                                                                pal.text_secondary,
+                                                                                diff_w,
+                                                                            );
                                                                         ui.add(
                                                                             egui::Label::new(
-                                                                                RichText::new(format!(
-                                                                                    "v{} [{}]: {}",
-                                                                                    i + 1,
-                                                                                    format_time_full(
-                                                                                        rev.edited_at
-                                                                                    ),
-                                                                                    rev.previous_text
-                                                                                ))
-                                                                                .size(11.5)
-                                                                                .color(
-                                                                                    pal.text_secondary,
-                                                                                ),
+                                                                                diff_job,
                                                                             )
                                                                             .wrap(),
                                                                         );
+                                                                        ui.add_space(3.0);
                                                                     }
                                                                 });
+                                                        }
+
+                                                        // Emoji Reaction Pills beneath bubble content
+                                                        if !msg.reactions.is_empty() {
+                                                            ui.add_space(4.0);
+                                                            ui.horizontal_wrapped(|ui| {
+                                                                ui.spacing_mut().item_spacing =
+                                                                    Vec2::new(5.0, 4.0);
+                                                                for rx in &msg.reactions {
+                                                                    let pill_fill = if rx.chosen {
+                                                                        pal.switch_on
+                                                                    } else {
+                                                                        Color32::from_rgba_unmultiplied(
+                                                                            255, 255, 255, 22,
+                                                                        )
+                                                                    };
+                                                                    let pill_txt = if rx.chosen {
+                                                                        Color32::WHITE
+                                                                    } else {
+                                                                        pal.text_primary
+                                                                    };
+                                                                    let btn = egui::Button::new(
+                                                                        RichText::new(format!(
+                                                                            "{} {}",
+                                                                            rx.emoji, rx.count
+                                                                        ))
+                                                                        .size(11.5)
+                                                                        .color(pill_txt),
+                                                                    )
+                                                                    .fill(pill_fill)
+                                                                    .corner_radius(
+                                                                        CornerRadius::same(11),
+                                                                    );
+                                                                    if ui.add(btn).clicked() {
+                                                                        pending_reaction = Some((
+                                                                            msg.msg_id,
+                                                                            rx.emoji.clone(),
+                                                                            rx.chosen,
+                                                                        ));
+                                                                    }
+                                                                }
+                                                            });
                                                         }
 
                                                         // Clean Telegram footer: optional DELETED/edited badge + timestamp + ✓✓
@@ -2782,14 +3980,64 @@ impl OnRustGramApp {
                                             .response
                                             .interact(Sense::click());
 
-                                        // Right-click bubble context menu: Reply / Copy / Edit / Pin / Delete / Download / Edit History
+                                        // Smooth jump-to-message scroll if requested
+                                        if self.scroll_to_msg_id == Some(msg.msg_id) {
+                                            inner_resp.scroll_to_me(Some(Align::Center));
+                                            consumed_scroll_target = true;
+                                        }
+
+                                        // Clicking a bubble while multi-select is active toggles selection
+                                        if multi_select_active && inner_resp.clicked() {
+                                            if !self.selected_msg_ids.remove(&msg.msg_id) {
+                                                self.selected_msg_ids.insert(msg.msg_id);
+                                            }
+                                        }
+
+                                        // Right-click bubble context menu: Quick React / Reply / Forward / No-Quote Forward / Select / Copy / Edit / Pin / Delete
                                         inner_resp.context_menu(|ui| {
+                                            ui.horizontal(|ui| {
+                                                for emo in ["👍", "❤️", "🔥", "😂", "😮", "😢"] {
+                                                    let already = msg
+                                                        .reactions
+                                                        .iter()
+                                                        .any(|r| r.emoji == emo && r.chosen);
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new(emo).size(15.0),
+                                                            )
+                                                            .frame(already),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        pending_reaction = Some((
+                                                            msg.msg_id,
+                                                            emo.to_string(),
+                                                            already,
+                                                        ));
+                                                        ui.close();
+                                                    }
+                                                }
+                                            });
+                                            ui.separator();
                                             if ui.button(tr.reply).clicked() {
                                                 self.editing_msg = None;
                                                 self.reply_to_msg = Some((
                                                     msg.msg_id,
                                                     truncate_str(&msg.text, 44),
                                                 ));
+                                                ui.close();
+                                            }
+                                            if ui.button(tr.forward_message).clicked() {
+                                                pending_forward = Some((vec![msg.msg_id], false));
+                                                ui.close();
+                                            }
+                                            if ui.button(tr.forward_no_quote).clicked() {
+                                                pending_forward = Some((vec![msg.msg_id], true));
+                                                ui.close();
+                                            }
+                                            if ui.button(tr.select_message).clicked() {
+                                                self.selected_msg_ids.insert(msg.msg_id);
                                                 ui.close();
                                             }
                                             if ui.button(tr.copy).clicked() {
@@ -2879,6 +4127,16 @@ impl OnRustGramApp {
                                 }
                             });
 
+                        // Auto-trigger scroll-up history pagination when user scrolls to the very top
+                        if scroll_out.state.clamped_offset().y <= 2.0
+                            && scroll_out.content_size.y > scroll_out.inner_rect.height() + 40.0
+                            && matches!(self.auth_stage, AuthStage::Authorized { .. })
+                            && self.loading_older_chat != Some(active_chat.peer_id)
+                            && !self.exhausted_older_chats.contains(&active_chat.peer_id)
+                        {
+                            pending_load_older = true;
+                        }
+
                         // Drag & Drop visual overlay when hovering files over the chat
                         if hovering_files {
                             ui.painter().rect_filled(
@@ -2903,6 +4161,27 @@ impl OnRustGramApp {
                         }
                     });
 
+                if consumed_scroll_target {
+                    self.scroll_to_msg_id = None;
+                }
+                if let Some(target_mid) = pending_jump_id {
+                    self.jump_to_message(active_chat.peer_id, target_mid, now_ui_sec);
+                }
+                if let Some((mid, emoji, chosen)) = pending_reaction {
+                    self.toggle_reaction(active_chat.clone(), mid, emoji, chosen);
+                }
+                if let Some((mid, opt_bytes)) = pending_poll_vote {
+                    self.vote_poll(active_chat.clone(), mid, opt_bytes);
+                }
+                if let Some((ids, drop_author)) = pending_forward {
+                    self.open_forward_picker(active_chat.clone(), ids, drop_author);
+                }
+                if pending_load_older {
+                    self.load_older_messages(active_chat.clone());
+                }
+                if let Some(url) = pending_open_url {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                }
                 if let Some((mid, orig_text)) = pending_edit {
                     self.reply_to_msg = None;
                     self.editing_msg = Some((mid, truncate_str(&orig_text, 44)));
@@ -3295,6 +4574,7 @@ impl OnRustGramApp {
             ActiveModal::CreateGroup => self.render_create_group_modal(ctx),
             ActiveModal::CreateChannel => self.render_create_channel_modal(ctx),
             ActiveModal::AddContact => self.render_add_contact_modal(ctx),
+            ActiveModal::ForwardPicker => self.render_forward_picker_modal(ctx),
         }
     }
 
@@ -3343,6 +4623,7 @@ impl OnRustGramApp {
                                     let heading = match page {
                                         SettingsPage::Main => tr.settings,
                                         SettingsPage::OnRustGram => tr.onrustgram_settings,
+                                        SettingsPage::ForensicFeed => tr.forensic_feed,
                                         SettingsPage::Notifications => tr.notifications,
                                         SettingsPage::ChatSettings => tr.chat_settings,
                                         SettingsPage::ChatFolders => tr.chat_folders,
@@ -3818,6 +5099,14 @@ impl OnRustGramApp {
                                         config_changed |= drawer_toggle_item(
                                             ui,
                                             modal_w,
+                                            Icon::Send,
+                                            tr.mark_read_after_reply,
+                                            &mut self.config.ghost.mark_read_after_reply,
+                                            pal,
+                                        );
+                                        config_changed |= drawer_toggle_item(
+                                            ui,
+                                            modal_w,
                                             Icon::Pencil,
                                             "Don't send typing status",
                                             &mut self.config.ghost.dont_send_typing,
@@ -3869,6 +5158,75 @@ impl OnRustGramApp {
 
                                         recessed_band(ui, modal_w, 8.0, pal.recessed_band);
 
+                                        let forensic_badge = format!(
+                                            "{} del · {} edit",
+                                            self.stats_deleted, self.stats_edited
+                                        );
+                                        if modal_menu_row(
+                                            ui,
+                                            modal_w,
+                                            Icon::ArchiveBox,
+                                            tr.forensic_feed,
+                                            Some(&forensic_badge),
+                                            pal.accent,
+                                            pal,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.active_modal =
+                                                ActiveModal::Settings(SettingsPage::ForensicFeed);
+                                        }
+
+                                        if !self.config.ghost.per_chat_ghost_disabled.is_empty() {
+                                            recessed_band(ui, modal_w, 8.0, pal.recessed_band);
+                                            Frame::new()
+                                                .inner_margin(Margin::symmetric(20, 10))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new("Per-Chat Ghost Exceptions (Normal Read Receipts):")
+                                                            .size(12.0)
+                                                            .strong()
+                                                            .color(pal.text_primary),
+                                                    );
+                                                    ui.add_space(4.0);
+                                                    let overrides: Vec<i64> = self
+                                                        .config
+                                                        .ghost
+                                                        .per_chat_ghost_disabled
+                                                        .iter()
+                                                        .copied()
+                                                        .collect();
+                                                    let mut remove_override = None;
+                                                    for pid in overrides {
+                                                        let name = self
+                                                            .chats
+                                                            .iter()
+                                                            .find(|c| c.peer_id == pid)
+                                                            .map(|c| c.title.clone())
+                                                            .unwrap_or_else(|| format!("Chat {pid}"));
+                                                        ui.horizontal(|ui| {
+                                                            ui.label(
+                                                                RichText::new(name)
+                                                                    .size(12.0)
+                                                                    .color(pal.text_secondary),
+                                                            );
+                                                            if ui.small_button("Restore Ghost").clicked() {
+                                                                remove_override = Some(pid);
+                                                            }
+                                                        });
+                                                    }
+                                                    if let Some(pid) = remove_override {
+                                                        self.config
+                                                            .ghost
+                                                            .per_chat_ghost_disabled
+                                                            .remove(&pid);
+                                                        config_changed = true;
+                                                    }
+                                                });
+                                        }
+
+                                        recessed_band(ui, modal_w, 8.0, pal.recessed_band);
+
                                         Frame::new()
                                             .inner_margin(Margin::symmetric(20, 14))
                                             .show(ui, |ui| {
@@ -3896,6 +5254,222 @@ impl OnRustGramApp {
                                                     open_path_in_os(&self.data_dir);
                                                 }
                                             });
+                                    }
+
+                                    SettingsPage::ForensicFeed => {
+                                        let mut jump_req: Option<(i64, i32)> = None;
+                                        Frame::new()
+                                            .inner_margin(Margin::symmetric(16, 10))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    if ui
+                                                        .selectable_label(
+                                                            self.forensic_filter == 0,
+                                                            "All",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.forensic_filter = 0;
+                                                    }
+                                                    if ui
+                                                        .selectable_label(
+                                                            self.forensic_filter == 1,
+                                                            format!(
+                                                                "Deleted ({})",
+                                                                self.stats_deleted
+                                                            ),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.forensic_filter = 1;
+                                                    }
+                                                    if ui
+                                                        .selectable_label(
+                                                            self.forensic_filter == 2,
+                                                            format!(
+                                                                "Edited ({})",
+                                                                self.stats_edited
+                                                            ),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.forensic_filter = 2;
+                                                    }
+                                                });
+                                                ui.add_space(6.0);
+                                                Frame::new()
+                                                    .fill(pal.search_fill)
+                                                    .corner_radius(CornerRadius::same(10))
+                                                    .inner_margin(Margin::symmetric(10, 5))
+                                                    .show(ui, |ui| {
+                                                        ui.add(
+                                                            TextEdit::singleline(
+                                                                &mut self.forensic_search,
+                                                            )
+                                                            .frame(Frame::NONE)
+                                                            .hint_text("Filter deleted/edited messages...")
+                                                            .desired_width(f32::INFINITY),
+                                                        );
+                                                    });
+                                                ui.add_space(8.0);
+
+                                                let fq = self.forensic_search.trim().to_lowercase();
+                                                let events = self
+                                                    .store
+                                                    .list_forensic_messages()
+                                                    .unwrap_or_default();
+                                                let mut shown = 0usize;
+                                                for (cid, chat_title, msg) in events {
+                                                    if self.forensic_filter == 1 && !msg.is_deleted {
+                                                        continue;
+                                                    }
+                                                    if self.forensic_filter == 2
+                                                        && msg.edit_history.is_empty()
+                                                    {
+                                                        continue;
+                                                    }
+                                                    if !fq.is_empty()
+                                                        && !chat_title.to_lowercase().contains(&fq)
+                                                        && !msg.text.to_lowercase().contains(&fq)
+                                                        && !msg
+                                                            .sender_name
+                                                            .to_lowercase()
+                                                            .contains(&fq)
+                                                        && !msg.edit_history.iter().any(|r| {
+                                                            r.previous_text
+                                                                .to_lowercase()
+                                                                .contains(&fq)
+                                                        })
+                                                    {
+                                                        continue;
+                                                    }
+                                                    shown += 1;
+                                                    Frame::new()
+                                                        .fill(if msg.is_deleted {
+                                                            pal.bubble_deleted
+                                                        } else {
+                                                            pal.search_fill
+                                                        })
+                                                        .corner_radius(CornerRadius::same(8))
+                                                        .inner_margin(Margin::symmetric(10, 7))
+                                                        .show(ui, |ui| {
+                                                            ui.set_width(modal_w - 52.0);
+                                                            ui.horizontal(|ui| {
+                                                                ui.label(
+                                                                    RichText::new(truncate_str(
+                                                                        &chat_title,
+                                                                        22,
+                                                                    ))
+                                                                    .size(12.0)
+                                                                    .strong()
+                                                                    .color(pal.accent),
+                                                                );
+                                                                if msg.is_deleted {
+                                                                    ui.label(
+                                                                        RichText::new("DELETED")
+                                                                            .size(10.0)
+                                                                            .strong()
+                                                                            .color(Color32::from_rgb(
+                                                                                245, 98, 114,
+                                                                            )),
+                                                                    );
+                                                                }
+                                                                if !msg.edit_history.is_empty() {
+                                                                    ui.label(
+                                                                        RichText::new(format!(
+                                                                            "EDITED ({})",
+                                                                            msg.edit_history.len()
+                                                                        ))
+                                                                        .size(10.0)
+                                                                        .strong()
+                                                                        .color(Color32::from_rgb(
+                                                                            245, 185, 66,
+                                                                        )),
+                                                                    );
+                                                                }
+                                                                ui.with_layout(
+                                                                    Layout::right_to_left(
+                                                                        Align::Center,
+                                                                    ),
+                                                                    |ui| {
+                                                                        if ui
+                                                                            .small_button("Jump →")
+                                                                            .clicked()
+                                                                        {
+                                                                            jump_req = Some((
+                                                                                cid,
+                                                                                msg.msg_id,
+                                                                            ));
+                                                                        }
+                                                                    },
+                                                                );
+                                                            });
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "{} · {}",
+                                                                    msg.sender_name,
+                                                                    format_time_full(
+                                                                        msg.deleted_at
+                                                                            .or_else(|| {
+                                                                                msg.edit_history
+                                                                                    .last()
+                                                                                    .map(|r| {
+                                                                                        r.edited_at
+                                                                                    })
+                                                                            })
+                                                                            .unwrap_or(
+                                                                                msg.timestamp
+                                                                            )
+                                                                    )
+                                                                ))
+                                                                .size(10.5)
+                                                                .color(pal.text_secondary),
+                                                            );
+                                                            if let Some(first_rev) =
+                                                                msg.edit_history.first()
+                                                            {
+                                                                let job = build_diff_layout_job(
+                                                                    &first_rev.previous_text,
+                                                                    &msg.text,
+                                                                    pal.text_primary,
+                                                                    modal_w - 72.0,
+                                                                );
+                                                                ui.add(
+                                                                    egui::Label::new(job).wrap(),
+                                                                );
+                                                            } else {
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(
+                                                                            truncate_str(
+                                                                                &msg.text, 180,
+                                                                            ),
+                                                                        )
+                                                                        .size(12.0)
+                                                                        .color(pal.text_primary),
+                                                                    )
+                                                                    .wrap(),
+                                                                );
+                                                            }
+                                                        });
+                                                    ui.add_space(6.0);
+                                                    if shown >= 50 {
+                                                        break;
+                                                    }
+                                                }
+                                                if shown == 0 {
+                                                    ui.label(
+                                                        RichText::new("No matching deleted or edited messages found.")
+                                                            .size(12.5)
+                                                            .color(pal.text_secondary),
+                                                    );
+                                                }
+                                            });
+                                        if let Some((cid, mid)) = jump_req {
+                                            let now_sec = ui.input(|i| i.time);
+                                            self.active_modal = ActiveModal::None;
+                                            self.jump_to_message(cid, mid, now_sec);
+                                        }
                                     }
 
                                     SettingsPage::Notifications => {
@@ -5641,6 +7215,133 @@ impl OnRustGramApp {
                     });
             });
     }
+
+    fn render_forward_picker_modal(&mut self, ctx: &egui::Context) {
+        let pal = self.palette();
+        let tr = strings(self.config.language);
+        let modal_w = 390.0;
+        let msg_count = self.forward_msg_ids.len();
+        let mut target_chat: Option<ChatSummary> = None;
+
+        Area::new(Id::unique("tg_forward_picker_modal"))
+            .order(Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(pal.sidebar_bg)
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(18))
+                    .show(ui, |ui| {
+                        ui.set_width(modal_w);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} ({msg_count} msg{})",
+                                    tr.forward_message,
+                                    if msg_count == 1 { "" } else { "s" }
+                                ))
+                                .size(16.0)
+                                .strong()
+                                .color(pal.text_primary),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if icon_button(
+                                    ui,
+                                    Icon::Close,
+                                    22.0,
+                                    pal.icon_muted,
+                                    pal.text_primary,
+                                )
+                                .clicked()
+                                {
+                                    self.active_modal = ActiveModal::None;
+                                }
+                            });
+                        });
+                        ui.add_space(8.0);
+
+                        let drop_color = if self.forward_drop_author {
+                            pal.accent
+                        } else {
+                            pal.text_primary
+                        };
+                        ui.checkbox(
+                            &mut self.forward_drop_author,
+                            RichText::new("Hide sender name (No-Quote / Anonymous Forward)")
+                                .size(12.2)
+                                .color(drop_color),
+                        );
+                        ui.add_space(8.0);
+
+                        Frame::new()
+                            .fill(pal.search_fill)
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.add(
+                                    TextEdit::singleline(&mut self.forward_search)
+                                        .frame(Frame::NONE)
+                                        .hint_text("Search target chat...")
+                                        .desired_width(f32::INFINITY),
+                                );
+                            });
+                        ui.add_space(8.0);
+
+                        let q = self.forward_search.trim().to_lowercase();
+                        let chats = self.chats.clone();
+                        ScrollArea::vertical()
+                            .id_salt("tg_forward_target_list")
+                            .max_height(300.0)
+                            .show(ui, |ui| {
+                                for chat in chats {
+                                    if !q.is_empty() && !chat.title.to_lowercase().contains(&q) {
+                                        continue;
+                                    }
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        Vec2::new(modal_w - 40.0, 46.0),
+                                        Sense::click(),
+                                    );
+                                    if resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            CornerRadius::same(8),
+                                            pal.hover_row,
+                                        );
+                                    }
+                                    let av = pos2(rect.left() + 22.0, rect.center().y);
+                                    ui.painter().circle_filled(
+                                        av,
+                                        16.0,
+                                        avatar_color_for(chat.peer_id),
+                                    );
+                                    ui.painter().text(
+                                        av,
+                                        Align2::CENTER_CENTER,
+                                        initials_for(&chat.title),
+                                        FontId::proportional(11.5),
+                                        Color32::WHITE,
+                                    );
+                                    ui.painter().text(
+                                        pos2(rect.left() + 48.0, rect.center().y),
+                                        Align2::LEFT_CENTER,
+                                        truncate_str(&chat.title, 34),
+                                        FontId::proportional(13.0),
+                                        pal.text_primary,
+                                    );
+                                    if resp.clicked() {
+                                        target_chat = Some(chat);
+                                    }
+                                }
+                            });
+                    });
+            });
+
+        if let Some(dest) = target_chat {
+            self.execute_forward(dest);
+        }
+    }
+
     // ─── In-App Fullscreen Image Lightbox Viewer ────────────────────────────────
 
     fn render_lightbox_overlay(&mut self, ctx: &egui::Context) {

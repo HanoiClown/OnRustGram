@@ -9,7 +9,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use grammers_client::Client;
 use grammers_client::client::{LoginToken, PasswordToken, SignInError};
 use grammers_client::media::Media;
-use grammers_client::message::{InputMessage, Message};
+use grammers_client::message::{InputMessage, InputReactions, Message};
 use grammers_client::peer::{Dialog, Peer};
 use grammers_client::update::Update;
 use grammers_mtsender::{ConnectionParams, InvocationError, SenderPool, UpdatesConfiguration};
@@ -23,9 +23,11 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::models::{
-    AuthStage, ChatKind, ChatSummary, ContactEntry, GhostSettings, StoredMessage, is_image_path,
-    is_text_previewable_path, now_unix,
+    AuthStage, ChatKind, ChatSummary, ContactEntry, GhostSettings, PollData, PollOptionData,
+    ReactionEntry, StoredMessage, WebPagePreview, is_image_path, is_text_previewable_path,
+    now_unix,
 };
+use crate::richtext::{entities_from_tl, entities_to_tl, parse_outgoing_markdown};
 use crate::session::FileSession;
 use crate::storage::ArchiveStore;
 
@@ -51,6 +53,10 @@ pub enum BackendCommand {
     LoadMessages {
         chat: ChatSummary,
     },
+    LoadOlderMessages {
+        chat: ChatSummary,
+        offset_id: i32,
+    },
     SendMessage {
         chat: ChatSummary,
         text: String,
@@ -62,6 +68,23 @@ pub enum BackendCommand {
         caption: String,
         reply_to: Option<i32>,
         send_as_photo: bool,
+    },
+    SendReaction {
+        chat: ChatSummary,
+        msg_id: i32,
+        emoji: String,
+        remove: bool,
+    },
+    VotePoll {
+        chat: ChatSummary,
+        msg_id: i32,
+        options: Vec<Vec<u8>>,
+    },
+    ForwardMessages {
+        from_chat: ChatSummary,
+        to_chat: ChatSummary,
+        msg_ids: Vec<i32>,
+        drop_author: bool,
     },
     DownloadMedia {
         chat: ChatSummary,
@@ -119,6 +142,16 @@ pub enum BackendEvent {
     MessagesUpdated {
         chat_id: i64,
         messages: Vec<StoredMessage>,
+    },
+    OlderMessagesLoaded {
+        chat_id: i64,
+        fetched_count: usize,
+        messages: Vec<StoredMessage>,
+    },
+    TypingIndicator {
+        chat_id: i64,
+        sender_name: String,
+        action: String,
     },
     ArchiveStats {
         total: usize,
@@ -652,14 +685,16 @@ pub fn spawn_telegram_backend(
                                         stored.attachment_path =
                                             Some(cached_path.to_string_lossy().into_owned());
                                         stored.has_remote_media = false;
-                                    } else if auto_dl && should_auto_download_media(&msg) {
+                                    } else if (auto_dl || ghost.save_deleted_messages)
+                                        && should_auto_download_media(&msg)
+                                    {
                                         to_auto_download.push(msg.clone());
                                     }
                                     let _ = store.upsert_message(stored, ghost.save_edit_history);
                                     fetched += 1;
                                 }
 
-                                // Background auto-download photos, stickers, and small text/code files!
+                                // Background auto-download photos, stickers, voice, and small text/code files!
                                 for dl_msg in to_auto_download {
                                     spawn_auto_media_download(
                                         dl_msg,
@@ -679,10 +714,14 @@ pub fn spawn_telegram_backend(
                                     } else {
                                         media_label(&pinned).unwrap_or_else(|| "Pinned message".into())
                                     };
-                                    let _ = store.set_chat_pinned_message(chat.peer_id, Some(pinned_text));
+                                    let _ = store.set_chat_pinned_message_with_id(
+                                        chat.peer_id,
+                                        Some(pinned.id()),
+                                        Some(pinned_text),
+                                    );
                                 }
 
-                                if !ghost.suppress_read_receipts() {
+                                if !ghost.suppress_read_receipts_for(chat.peer_id) {
                                     let _ = conn.client.mark_as_read(peer_ref).await;
                                     let _ = store.clear_unread(chat.peer_id);
                                 }
@@ -706,6 +745,62 @@ pub fn spawn_telegram_backend(
                             }
                         }
 
+                        BackendCommand::LoadOlderMessages { chat, offset_id } => {
+                            let Some(conn) = active.as_ref() else {
+                                continue;
+                            };
+                            let ghost = ghost_state
+                                .read()
+                                .map(|g| g.clone())
+                                .unwrap_or_default();
+                            if let Some(peer_ref) = peer_ref_from_summary(&chat) {
+                                let mut iter = conn
+                                    .client
+                                    .iter_messages(peer_ref)
+                                    .offset_id(offset_id)
+                                    .limit(50);
+                                let mut fetched = 0usize;
+                                let auto_dl = auto_download_flag.load(Ordering::Relaxed);
+                                let mut to_auto_download: Vec<Message> = Vec::new();
+                                while let Ok(Some(msg)) = iter.next().await {
+                                    let mut stored = message_to_stored(&msg, chat.peer_id);
+                                    if let Some(cached_path) =
+                                        existing_cached_media(&media_cache_dir, &msg, chat.peer_id)
+                                    {
+                                        stored.attachment_path =
+                                            Some(cached_path.to_string_lossy().into_owned());
+                                        stored.has_remote_media = false;
+                                    } else if (auto_dl || ghost.save_deleted_messages)
+                                        && should_auto_download_media(&msg)
+                                    {
+                                        to_auto_download.push(msg.clone());
+                                    }
+                                    let _ = store.upsert_message(stored, ghost.save_edit_history);
+                                    fetched += 1;
+                                }
+                                for dl_msg in to_auto_download {
+                                    spawn_auto_media_download(
+                                        dl_msg,
+                                        chat.peer_id,
+                                        media_cache_dir.clone(),
+                                        store.clone(),
+                                        Arc::clone(&media_sem),
+                                        Arc::clone(&in_flight_media),
+                                        evt_tx.clone(),
+                                        repaint_ctx.clone(),
+                                    );
+                                }
+                                if let Ok(messages) = store.get_messages(chat.peer_id) {
+                                    emit(BackendEvent::OlderMessagesLoaded {
+                                        chat_id: chat.peer_id,
+                                        fetched_count: fetched,
+                                        messages,
+                                    });
+                                }
+                                emit_stats(&store, &evt_tx, &repaint_ctx);
+                            }
+                        }
+
                         BackendCommand::SendMessage {
                             chat,
                             text,
@@ -722,7 +817,12 @@ pub fn spawn_telegram_backend(
                                 emit(BackendEvent::Error("Invalid peer ID for chat.".into()));
                                 continue;
                             };
-                            let mut input = InputMessage::new().text(text);
+                            let (plain, parsed_entities) = parse_outgoing_markdown(&text);
+                            let tl_entities = entities_to_tl(&plain, &parsed_entities);
+                            let mut input = InputMessage::new().text(plain);
+                            if !tl_entities.is_empty() {
+                                input = input.fmt_entities(tl_entities);
+                            }
                             if let Some(reply_id) = reply_to {
                                 input = input.reply_to(Some(reply_id));
                             }
@@ -730,6 +830,13 @@ pub fn spawn_telegram_backend(
                                 Ok(sent) => {
                                     let stored = message_to_stored(&sent, chat.peer_id);
                                     let _ = store.upsert_message(stored, ghost.save_edit_history);
+                                    let _ = store.set_chat_draft(chat.peer_id, None);
+                                    if ghost.mark_read_after_reply
+                                        || !ghost.suppress_read_receipts_for(chat.peer_id)
+                                    {
+                                        let _ = conn.client.mark_as_read(peer_ref).await;
+                                        let _ = store.clear_unread(chat.peer_id);
+                                    }
                                     if ghost.enforce_offline() {
                                         let _ = enforce_offline(&conn.client).await;
                                     }
@@ -781,7 +888,12 @@ pub fn spawn_telegram_backend(
                             emit(BackendEvent::Status(format!("Uploading {file_name}...")));
                             match conn.client.upload_file(&path).await {
                                 Ok(uploaded) => {
-                                    let mut input = InputMessage::new().text(caption);
+                                    let (plain_cap, parsed_ents) = parse_outgoing_markdown(&caption);
+                                    let tl_ents = entities_to_tl(&plain_cap, &parsed_ents);
+                                    let mut input = InputMessage::new().text(plain_cap);
+                                    if !tl_ents.is_empty() {
+                                        input = input.fmt_entities(tl_ents);
+                                    }
                                     if let Some(reply_id) = reply_to {
                                         input = input.reply_to(Some(reply_id));
                                     }
@@ -799,6 +911,13 @@ pub fn spawn_telegram_backend(
                                             stored.attachment_is_image = img;
                                             stored.has_remote_media = false;
                                             let _ = store.upsert_message(stored, ghost.save_edit_history);
+                                            let _ = store.set_chat_draft(chat.peer_id, None);
+                                            if ghost.mark_read_after_reply
+                                                || !ghost.suppress_read_receipts_for(chat.peer_id)
+                                            {
+                                                let _ = conn.client.mark_as_read(peer_ref).await;
+                                                let _ = store.clear_unread(chat.peer_id);
+                                            }
                                             if ghost.enforce_offline() {
                                                 let _ = enforce_offline(&conn.client).await;
                                             }
@@ -828,6 +947,163 @@ pub fn spawn_telegram_backend(
                                     emit(BackendEvent::Error(format!(
                                         "Failed to upload {file_name}: {err}"
                                     )));
+                                }
+                            }
+                        }
+
+                        BackendCommand::SendReaction {
+                            chat,
+                            msg_id,
+                            emoji,
+                            remove,
+                        } => {
+                            let Some(conn) = active.as_ref() else {
+                                continue;
+                            };
+                            let Some(peer_ref) = peer_ref_from_summary(&chat) else {
+                                continue;
+                            };
+                            let req = if remove {
+                                InputReactions::remove()
+                            } else {
+                                InputReactions::emoticon(emoji.clone()).add_to_recent()
+                            };
+                            match conn.client.send_reactions(peer_ref, msg_id, req).await {
+                                Ok(()) => {
+                                    if let Ok(msgs) = store.get_messages(chat.peer_id) {
+                                        if let Some(m) = msgs.into_iter().find(|m| m.msg_id == msg_id) {
+                                            let updated = toggle_local_reaction(m.reactions, &emoji, remove);
+                                            let _ = store.update_message_reactions(
+                                                chat.peer_id,
+                                                msg_id,
+                                                updated,
+                                            );
+                                        }
+                                    }
+                                    if let Ok(messages) = store.get_messages(chat.peer_id) {
+                                        emit(BackendEvent::MessagesUpdated {
+                                            chat_id: chat.peer_id,
+                                            messages,
+                                        });
+                                    }
+                                }
+                                Err(err) => {
+                                    emit(BackendEvent::Error(format!(
+                                        "Could not send reaction: {err}"
+                                    )));
+                                }
+                            }
+                        }
+
+                        BackendCommand::VotePoll {
+                            chat,
+                            msg_id,
+                            options,
+                        } => {
+                            let Some(conn) = active.as_ref() else {
+                                continue;
+                            };
+                            let Some(peer_ref) = peer_ref_from_summary(&chat) else {
+                                continue;
+                            };
+                            let req = tl::functions::messages::SendVote {
+                                peer: peer_ref.into(),
+                                msg_id,
+                                options,
+                            };
+                            match conn.client.invoke(&req).await {
+                                Ok(_) => {
+                                    // Refresh updated poll totals from Telegram
+                                    if let Ok(mut list) =
+                                        conn.client.get_messages_by_id(peer_ref, &[msg_id]).await
+                                    {
+                                        if let Some(Some(msg)) = list.pop() {
+                                            if let Some(poll) = extract_poll(&msg) {
+                                                let _ = store.update_message_poll(
+                                                    chat.peer_id,
+                                                    msg_id,
+                                                    poll,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    if let Ok(messages) = store.get_messages(chat.peer_id) {
+                                        emit(BackendEvent::MessagesUpdated {
+                                            chat_id: chat.peer_id,
+                                            messages,
+                                        });
+                                    }
+                                    emit(BackendEvent::Status("Poll vote submitted.".into()));
+                                }
+                                Err(err) => {
+                                    emit(BackendEvent::Error(format!("Poll vote failed: {err}")));
+                                }
+                            }
+                        }
+
+                        BackendCommand::ForwardMessages {
+                            from_chat,
+                            to_chat,
+                            msg_ids,
+                            drop_author,
+                        } => {
+                            let Some(conn) = active.as_ref() else {
+                                continue;
+                            };
+                            if msg_ids.is_empty() {
+                                continue;
+                            }
+                            let (Some(from_ref), Some(to_ref)) = (
+                                peer_ref_from_summary(&from_chat),
+                                peer_ref_from_summary(&to_chat),
+                            ) else {
+                                continue;
+                            };
+                            let base_rand = now_unix() * 1_000_000;
+                            let random_id: Vec<i64> = msg_ids
+                                .iter()
+                                .enumerate()
+                                .map(|(i, id)| base_rand ^ ((*id as i64) << 16) ^ (i as i64 + 1))
+                                .collect();
+                            let req = tl::functions::messages::ForwardMessages {
+                                silent: false,
+                                background: false,
+                                with_my_score: false,
+                                drop_author,
+                                drop_media_captions: false,
+                                noforwards: false,
+                                allow_paid_floodskip: false,
+                                from_ephemeral: false,
+                                from_peer: from_ref.into(),
+                                id: msg_ids.clone(),
+                                random_id,
+                                to_peer: to_ref.into(),
+                                top_msg_id: None,
+                                reply_to: None,
+                                schedule_date: None,
+                                schedule_repeat_period: None,
+                                send_as: None,
+                                quick_reply_shortcut: None,
+                                effect: None,
+                                video_timestamp: None,
+                                allow_paid_stars: None,
+                                suggested_post: None,
+                            };
+                            match conn.client.invoke(&req).await {
+                                Ok(_) => {
+                                    let label = if drop_author {
+                                        "without author"
+                                    } else {
+                                        "with attribution"
+                                    };
+                                    emit(BackendEvent::Status(format!(
+                                        "Forwarded {} message(s) to {} ({label}).",
+                                        msg_ids.len(),
+                                        to_chat.title
+                                    )));
+                                }
+                                Err(err) => {
+                                    emit(BackendEvent::Error(format!("Forward failed: {err}")));
                                 }
                             }
                         }
@@ -909,15 +1185,22 @@ pub fn spawn_telegram_backend(
                             let Some(peer_ref) = peer_ref_from_summary(&chat) else {
                                 continue;
                             };
+                            let (plain_edit, parsed_ents) = parse_outgoing_markdown(&new_text);
+                            let tl_ents = entities_to_tl(&plain_edit, &parsed_ents);
+                            let mut edit_input = InputMessage::new().text(plain_edit.clone());
+                            if !tl_ents.is_empty() {
+                                edit_input = edit_input.fmt_entities(tl_ents);
+                            }
                             match conn
                                 .client
-                                .edit_message(peer_ref, msg_id, InputMessage::new().text(new_text.clone()))
+                                .edit_message(peer_ref, msg_id, edit_input)
                                 .await
                             {
                                 Ok(()) => {
                                     if let Ok(msgs) = store.get_messages(chat.peer_id) {
                                         if let Some(mut m) = msgs.into_iter().find(|m| m.msg_id == msg_id) {
-                                            m.text = new_text;
+                                            m.text = plain_edit;
+                                            m.entities = parsed_ents;
                                             let _ = store.upsert_message(m, ghost.save_edit_history);
                                         }
                                     }
@@ -993,8 +1276,9 @@ pub fn spawn_telegram_backend(
                             };
                             match conn.client.pin_message(peer_ref, msg_id).await {
                                 Ok(()) => {
-                                    let _ = store.set_chat_pinned_message(
+                                    let _ = store.set_chat_pinned_message_with_id(
                                         chat.peer_id,
+                                        Some(msg_id),
                                         Some(text_preview),
                                     );
                                     if let Ok(chats) = store.list_chats() {
@@ -1640,8 +1924,10 @@ async fn handle_live_update(
             if let Some(cached) = existing_cached_media(media_cache_dir, &msg, chat_id) {
                 stored.attachment_path = Some(cached.to_string_lossy().into_owned());
                 stored.has_remote_media = false;
-            } else if auto_download_flag.load(Ordering::Relaxed) && should_auto_download_media(&msg) {
-                // Anti-Recall Media Vault + instant inline previews: cache photo/text files right on arrival!
+            } else if (auto_download_flag.load(Ordering::Relaxed) || ghost.save_deleted_messages)
+                && should_auto_download_media(&msg)
+            {
+                // Anti-Recall Media Vault + instant inline previews: cache photo/voice/text files right on arrival!
                 spawn_auto_media_download(
                     (*msg).clone(),
                     chat_id,
@@ -1718,6 +2004,69 @@ async fn handle_live_update(
             }
         }
 
+        Update::Raw(raw) => match raw.raw {
+            tl::enums::Update::UserTyping(u) => {
+                if let Some(chat_id) = PeerId::user(u.user_id).and_then(PeerId::bot_api_dialog_id) {
+                    if let Some(act) = format_typing_action(&u.action) {
+                        let _ = evt_tx.send(BackendEvent::TypingIndicator {
+                            chat_id,
+                            sender_name: String::new(),
+                            action: act.to_string(),
+                        });
+                        repaint_ctx.request_repaint();
+                    }
+                }
+            }
+            tl::enums::Update::ChatUserTyping(u) => {
+                if let Some(chat_id) = PeerId::chat(u.chat_id).and_then(PeerId::bot_api_dialog_id) {
+                    if let Some(act) = format_typing_action(&u.action) {
+                        let _ = evt_tx.send(BackendEvent::TypingIndicator {
+                            chat_id,
+                            sender_name: "Someone".into(),
+                            action: act.to_string(),
+                        });
+                        repaint_ctx.request_repaint();
+                    }
+                }
+            }
+            tl::enums::Update::ChannelUserTyping(u) => {
+                if let Some(chat_id) =
+                    PeerId::channel(u.channel_id).and_then(PeerId::bot_api_dialog_id)
+                {
+                    if let Some(act) = format_typing_action(&u.action) {
+                        let _ = evt_tx.send(BackendEvent::TypingIndicator {
+                            chat_id,
+                            sender_name: "Someone".into(),
+                            action: act.to_string(),
+                        });
+                        repaint_ctx.request_repaint();
+                    }
+                }
+            }
+            tl::enums::Update::MessageReactions(u) => {
+                let chat_id = match u.peer {
+                    tl::enums::Peer::User(p) => {
+                        PeerId::user(p.user_id).and_then(PeerId::bot_api_dialog_id)
+                    }
+                    tl::enums::Peer::Chat(p) => {
+                        PeerId::chat(p.chat_id).and_then(PeerId::bot_api_dialog_id)
+                    }
+                    tl::enums::Peer::Channel(p) => {
+                        PeerId::channel(p.channel_id).and_then(PeerId::bot_api_dialog_id)
+                    }
+                };
+                if let Some(chat_id) = chat_id {
+                    let reactions = reactions_from_tl(&u.reactions);
+                    let _ = store.update_message_reactions(chat_id, u.msg_id, reactions);
+                    if let Ok(messages) = store.get_messages(chat_id) {
+                        let _ = evt_tx.send(BackendEvent::MessagesUpdated { chat_id, messages });
+                        repaint_ctx.request_repaint();
+                    }
+                }
+            }
+            _ => {}
+        },
+
         _ => {}
     }
 }
@@ -1788,7 +2137,13 @@ fn should_auto_download_media(msg: &Message) -> bool {
             let is_txt = doc.mime_type().is_some_and(|m| {
                 m.starts_with("text/") || m == "application/json" || m == "application/toml"
             }) || is_text_previewable_path(Path::new(name));
-            (is_img && size <= 8 * 1024 * 1024) || (is_txt && size <= 256 * 1024)
+            let is_audio = doc.mime_type().is_some_and(|m| m.starts_with("audio/"))
+                || name.ends_with(".ogg")
+                || name.ends_with(".oga")
+                || name.ends_with(".mp3");
+            (is_img && size <= 8 * 1024 * 1024)
+                || (is_txt && size <= 256 * 1024)
+                || (is_audio && size <= 4 * 1024 * 1024)
         }
         _ => false,
     }
@@ -2105,6 +2460,8 @@ async fn load_archived_folder_dialogs(
             avatar_path,
             member_count,
             pinned_message: None,
+            pinned_message_id: None,
+            draft_text: None,
             unread_count: d.unread_count,
             last_sender_prefix: sender_prefix,
             last_is_outgoing: is_out,
@@ -2285,6 +2642,8 @@ fn dialog_to_summary(dialog: &Dialog) -> Option<ChatSummary> {
         avatar_path: None,
         member_count,
         pinned_message: None,
+        pinned_message_id: None,
+        draft_text: None,
         unread_count,
         last_sender_prefix,
         last_is_outgoing,
@@ -2325,12 +2684,29 @@ fn message_to_stored(msg: &Message, chat_id: i64) -> StoredMessage {
     let (attachment_name, attachment_size, attachment_is_image, has_remote_media) =
         extract_media_meta(msg);
 
+    let text = msg.text().to_string();
+    let entities = msg
+        .fmt_entities()
+        .map(|raw| entities_from_tl(&text, raw))
+        .unwrap_or_default();
+    let reactions = extract_reactions(msg);
+    let poll = extract_poll(msg);
+    let webpage = extract_webpage(msg);
+    let grouped_id = msg.grouped_id();
+    let forwarded_from = extract_forward_from(msg);
+
     StoredMessage {
         chat_id,
         msg_id: msg.id(),
         sender_name,
         sender_id: msg.sender_id().and_then(PeerId::bot_api_dialog_id),
-        text: msg.text().to_string(),
+        text,
+        entities,
+        reactions,
+        poll,
+        webpage,
+        grouped_id,
+        forwarded_from,
         media_badge: media_label(msg),
         attachment_path: None,
         attachment_name,
@@ -2344,6 +2720,167 @@ fn message_to_stored(msg: &Message, chat_id: i64) -> StoredMessage {
         deleted_at: None,
         edit_history: Vec::new(),
     }
+}
+
+fn format_typing_action(action: &tl::enums::SendMessageAction) -> Option<&'static str> {
+    match action {
+        tl::enums::SendMessageAction::SendMessageCancelAction => None,
+        tl::enums::SendMessageAction::SendMessageTypingAction => Some("typing..."),
+        tl::enums::SendMessageAction::SendMessageRecordAudioAction => Some("recording voice..."),
+        tl::enums::SendMessageAction::SendMessageRecordVideoAction
+        | tl::enums::SendMessageAction::SendMessageRecordRoundAction => Some("recording video..."),
+        tl::enums::SendMessageAction::SendMessageUploadPhotoAction(_) => Some("sending photo..."),
+        tl::enums::SendMessageAction::SendMessageUploadVideoAction(_)
+        | tl::enums::SendMessageAction::SendMessageUploadRoundAction(_) => Some("sending video..."),
+        tl::enums::SendMessageAction::SendMessageUploadDocumentAction(_) => Some("sending file..."),
+        tl::enums::SendMessageAction::SendMessageChooseStickerAction => Some("choosing sticker..."),
+        _ => Some("typing..."),
+    }
+}
+
+pub fn toggle_local_reaction(
+    mut current: Vec<ReactionEntry>,
+    emoji: &str,
+    remove: bool,
+) -> Vec<ReactionEntry> {
+    // Clear previous chosen flag if switching reaction
+    for r in &mut current {
+        if r.chosen {
+            r.chosen = false;
+            r.count = (r.count - 1).max(0);
+        }
+    }
+    if !remove {
+        if let Some(existing) = current.iter_mut().find(|r| r.emoji == emoji) {
+            existing.chosen = true;
+            existing.count += 1;
+        } else {
+            current.push(ReactionEntry {
+                emoji: emoji.to_string(),
+                count: 1,
+                chosen: true,
+            });
+        }
+    }
+    current.retain(|r| r.count > 0);
+    current
+}
+
+fn reactions_from_tl(raw: &tl::enums::MessageReactions) -> Vec<ReactionEntry> {
+    let tl::enums::MessageReactions::Reactions(r) = raw;
+    let mut out = Vec::new();
+    for rc in &r.results {
+        let tl::enums::ReactionCount::Count(c) = rc;
+        let emoji = match &c.reaction {
+            tl::enums::Reaction::Emoji(e) => e.emoticon.clone(),
+            tl::enums::Reaction::CustomEmoji(_) => "✨".to_string(),
+            tl::enums::Reaction::Paid => "⭐".to_string(),
+            tl::enums::Reaction::Empty => continue,
+        };
+        out.push(ReactionEntry {
+            emoji,
+            count: c.count,
+            chosen: c.chosen_order.is_some(),
+        });
+    }
+    out
+}
+
+fn extract_reactions(msg: &Message) -> Vec<ReactionEntry> {
+    match &msg.raw {
+        tl::enums::Message::Message(m) => m
+            .reactions
+            .as_ref()
+            .map(reactions_from_tl)
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+fn text_from_twe(twe: &tl::enums::TextWithEntities) -> String {
+    let tl::enums::TextWithEntities::Entities(t) = twe;
+    t.text.clone()
+}
+
+fn extract_poll(msg: &Message) -> Option<PollData> {
+    let Some(Media::Poll(poll)) = msg.media() else {
+        return None;
+    };
+    let voter_map: HashMap<Vec<u8>, (i32, bool, bool)> = poll
+        .raw_results
+        .results
+        .as_ref()
+        .map(|list| {
+            list.iter()
+                .map(|r| {
+                    let tl::enums::PollAnswerVoters::Voters(v) = r;
+                    (v.option.clone(), (v.voters.unwrap_or(0), v.chosen, v.correct))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut options = Vec::new();
+    for ans in &poll.raw.answers {
+        if let tl::enums::PollAnswer::Answer(a) = ans {
+            let (voters, chosen, correct) = voter_map
+                .get(&a.option)
+                .copied()
+                .unwrap_or((0, false, false));
+            options.push(PollOptionData {
+                text: text_from_twe(&a.text),
+                option_bytes: a.option.clone(),
+                voters,
+                chosen,
+                correct,
+            });
+        }
+    }
+
+    Some(PollData {
+        poll_id: poll.raw.id,
+        question: text_from_twe(&poll.raw.question),
+        options,
+        total_voters: poll.raw_results.total_voters.unwrap_or(0),
+        closed: poll.raw.closed,
+        quiz: poll.raw.quiz,
+        multiple_choice: poll.raw.multiple_choice,
+    })
+}
+
+fn extract_webpage(msg: &Message) -> Option<WebPagePreview> {
+    let Some(Media::WebPage(wp)) = msg.media() else {
+        return None;
+    };
+    if let tl::enums::WebPage::Page(p) = &wp.raw.webpage {
+        Some(WebPagePreview {
+            url: p.url.clone(),
+            display_url: p.display_url.clone(),
+            site_name: p.site_name.clone(),
+            title: p.title.clone(),
+            description: p.description.clone(),
+        })
+    } else {
+        None
+    }
+}
+
+fn extract_forward_from(msg: &Message) -> Option<String> {
+    let tl::enums::MessageFwdHeader::Header(h) = msg.forward_header()?;
+    if let Some(name) = h.from_name.filter(|s| !s.is_empty()) {
+        return Some(name);
+    }
+    if let Some(author) = h.post_author.filter(|s| !s.is_empty()) {
+        return Some(author);
+    }
+    if let Some(peer) = h.from_id {
+        return Some(match peer {
+            tl::enums::Peer::User(u) => format!("User {}", u.user_id),
+            tl::enums::Peer::Chat(c) => format!("Group {}", c.chat_id),
+            tl::enums::Peer::Channel(c) => format!("Channel {}", c.channel_id),
+        });
+    }
+    Some("Forwarded message".into())
 }
 
 fn extract_media_meta(msg: &Message) -> (Option<String>, Option<u64>, bool, bool) {

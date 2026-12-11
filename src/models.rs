@@ -1,7 +1,10 @@
+use std::collections::HashSet;
+
 use chrono::{DateTime, Local, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::UiLanguage;
+use crate::richtext::TextEntity;
 
 /// Official open-source Telegram Desktop client API credentials (the same public
 /// desktop client identifier used by open-source Telegram Desktop / AyuGramDesktop builds).
@@ -11,11 +14,16 @@ pub const DEFAULT_OPEN_SOURCE_API_ID: i32 = 2040;
 pub const DEFAULT_OPEN_SOURCE_API_HASH: &str = "b18441a1ff607e10a989891a5462e627";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct GhostSettings {
     /// Master toggle for Ghost Mode privacy suite.
     pub ghost_mode: bool,
     /// Prevent sending read receipts (`messages.readHistory` / `channels.readHistory`).
     pub dont_read_messages: bool,
+    /// Automatically mark the chat read on Telegram when *you* send a reply (AyuGram workflow).
+    pub mark_read_after_reply: bool,
+    /// Per-chat override set: peer IDs in this set disable Ghost Mode suppression (read/typing allowed).
+    pub per_chat_ghost_disabled: HashSet<i64>,
     /// Prevent sending typing / recording actions.
     pub dont_send_typing: bool,
     /// Keep Telegram account status reported as offline.
@@ -35,6 +43,8 @@ impl Default for GhostSettings {
         Self {
             ghost_mode: true,
             dont_read_messages: true,
+            mark_read_after_reply: true,
+            per_chat_ghost_disabled: HashSet::new(),
             dont_send_typing: true,
             stay_offline: true,
             save_deleted_messages: true,
@@ -50,8 +60,20 @@ impl GhostSettings {
         self.ghost_mode && self.dont_read_messages
     }
 
+    pub fn suppress_read_receipts_for(&self, chat_id: i64) -> bool {
+        self.suppress_read_receipts() && !self.per_chat_ghost_disabled.contains(&chat_id)
+    }
+
     pub fn suppress_typing(&self) -> bool {
         self.ghost_mode && self.dont_send_typing
+    }
+
+    pub fn suppress_typing_for(&self, chat_id: i64) -> bool {
+        self.suppress_typing() && !self.per_chat_ghost_disabled.contains(&chat_id)
+    }
+
+    pub fn is_ghost_active_for(&self, chat_id: i64) -> bool {
+        self.ghost_mode && !self.per_chat_ghost_disabled.contains(&chat_id)
     }
 
     pub fn enforce_offline(&self) -> bool {
@@ -156,6 +178,8 @@ pub struct ChatSummary {
     pub avatar_path: Option<String>,
     pub member_count: Option<i32>,
     pub pinned_message: Option<String>,
+    pub pinned_message_id: Option<i32>,
+    pub draft_text: Option<String>,
     pub unread_count: i32,
     pub last_sender_prefix: Option<String>,
     pub last_is_outgoing: bool,
@@ -178,6 +202,8 @@ impl Default for ChatSummary {
             avatar_path: None,
             member_count: None,
             pinned_message: None,
+            pinned_message_id: None,
+            draft_text: None,
             unread_count: 0,
             last_sender_prefix: None,
             last_is_outgoing: false,
@@ -202,6 +228,42 @@ pub struct EditRevision {
     pub edited_at: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReactionEntry {
+    pub emoji: String,
+    pub count: i32,
+    pub chosen: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PollOptionData {
+    pub text: String,
+    pub option_bytes: Vec<u8>,
+    pub voters: i32,
+    pub chosen: bool,
+    pub correct: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PollData {
+    pub poll_id: i64,
+    pub question: String,
+    pub options: Vec<PollOptionData>,
+    pub total_voters: i32,
+    pub closed: bool,
+    pub quiz: bool,
+    pub multiple_choice: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WebPagePreview {
+    pub url: String,
+    pub display_url: String,
+    pub site_name: Option<String>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StoredMessage {
@@ -210,6 +272,12 @@ pub struct StoredMessage {
     pub sender_name: String,
     pub sender_id: Option<i64>,
     pub text: String,
+    pub entities: Vec<TextEntity>,
+    pub reactions: Vec<ReactionEntry>,
+    pub poll: Option<PollData>,
+    pub webpage: Option<WebPagePreview>,
+    pub grouped_id: Option<i64>,
+    pub forwarded_from: Option<String>,
     pub media_badge: Option<String>,
     pub attachment_path: Option<String>,
     pub attachment_name: Option<String>,
@@ -232,6 +300,12 @@ impl Default for StoredMessage {
             sender_name: String::new(),
             sender_id: None,
             text: String::new(),
+            entities: Vec::new(),
+            reactions: Vec::new(),
+            poll: None,
+            webpage: None,
+            grouped_id: None,
+            forwarded_from: None,
             media_badge: None,
             attachment_path: None,
             attachment_name: None,

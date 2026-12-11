@@ -2,7 +2,7 @@
 
 **Project:** `OnRustGram` (`C:\Users\tima1\.gemini\antigravity\scratch\OnRustGram`)  
 **Repository:** https://github.com/HanoiClown/OnRustGram  
-**Current Version:** `v0.4.0` (GNU GPLv3)  
+**Current Version:** `v0.6.0` (GNU GPLv3)  
 **Last Updated:** 2026-12-11
 
 ---
@@ -118,10 +118,12 @@ Even after `v0.4.0`, several critical gaps remain when using a **live Telegram a
   3. ✅ Inline `.txt` / `.md` / `.json` / `.rs` / `.py` / `.log` / `.csv` monospace preview card + in-app full-file scrollable viewer modal with line numbers & Copy All (**1.3**)
   4. ✅ In-app fullscreen Image Lightbox viewer (zoom, `←`/`→` gallery navigation, Copy Image, Save As...) + `Ctrl+V` clipboard screenshot paste (**1.4**, **1.5**)
   5. ✅ Real Telegram user/group/channel circular profile photo avatars (`cache/avatars/`) (**1.6**)
-- **Phase B (`v0.6.0` — AyuGram Vault & Core Chat UX)** — ⏳ **QUEUED FOR NEXT SESSION (after quota refill)**:
-  1. Anti-Recall Media Vault pre-caching deleted photos/files (**3.1**)
-  2. "Mark Read After Reply" + per-chat Ghost Mode overrides (**3.2**) & visual edit word-diff (**3.3**)
-  3. Rich text entities / code blocks / clickable links (**2.1**), scroll-up history pagination (**2.2**), jump-to-reply (**2.3**), reactions (**2.5**), and forwarding (**2.4**, **3.4**)
-- **Phase C (`v1.0.0` — Multi-Account, Tray, Proxy & Encryption)**:
+- **Phase B (`v0.6.0` — AyuGram Vault & Core Chat UX)** — ✅ **COMPLETED & SHIPPED**:
+  1. ✅ Anti-Recall Media Vault pre-caching incoming photos, stickers, voice/audio & small docs before deletion (**3.1**)
+  2. ✅ "Mark Read After I Reply" + per-chat Ghost Mode overrides (**3.2**) & visual word-diff edit history (`v1 → v2 → current`) (**3.3**)
+  3. ✅ Rich text entities (`Bold`, `Italic`, `Code`, fenced `Pre` + Copy Code, click-to-reveal `Spoiler`, clickable URLs/mentions/hashtags) & outgoing Markdown parser (**2.1**)
+  4. ✅ Infinite scroll-up history pagination (**2.2**), click-to-jump on quoted replies & Pinned Message Banner with highlight flash (**2.3**), Emoji Reactions & Interactive Polls (**2.5**), WebPage Link Preview cards & Media Album mosaic grid (**1.7**, **1.8**)
+  5. ✅ Forward Messages, No-Quote / Anonymous Forward (`drop_author`), Multi-Select action bar (**2.4**, **3.4**), per-chat saved Drafts & live Typing Indicators (**2.9**), and Global Deleted & Edited Forensic Feed (**3.5**)
+- **Phase C (`v1.0.0` — Multi-Account, Chat Info, Tray, Proxy & Privacy)** — ⏳ **IN PROGRESS**:
   1. Multi-account session switcher (**2.7**), right-side Chat Info / Shared Media panel (**2.6**)
   2. Windows System Tray & native notifications (**4.2**), SOCKS5 proxy (**4.3**), and local passcode encryption + Streamer Mode (**3.6**)

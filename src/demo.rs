@@ -1,6 +1,8 @@
 use crate::models::{
-    CallLogEntry, ChatKind, ChatSummary, ContactEntry, EditRevision, StoredMessage, now_unix,
+    CallLogEntry, ChatKind, ChatSummary, ContactEntry, EditRevision, PollData, PollOptionData,
+    ReactionEntry, StoredMessage, WebPagePreview, now_unix,
 };
+use crate::richtext::parse_outgoing_markdown;
 use crate::storage::ArchiveStore;
 
 /// Populates a clean local sandbox inside the real `redb` ArchiveStore — including
@@ -21,6 +23,8 @@ pub fn seed_demo_sandbox(store: &ArchiveStore) -> anyhow::Result<Vec<ChatSummary
             avatar_path: None,
             member_count: None,
             pinned_message: None,
+            pinned_message_id: None,
+            draft_text: None,
             unread_count: 2,
             last_sender_prefix: None,
             last_is_outgoing: false,
@@ -40,8 +44,10 @@ pub fn seed_demo_sandbox(store: &ArchiveStore) -> anyhow::Result<Vec<ChatSummary
             avatar_path: None,
             member_count: Some(28),
             pinned_message: Some(
-                "OnRustGram v0.4: QR Login, real file attachments, inline image previews, and Archive folder live!".into(),
+                "OnRustGram v0.6: Rich Markdown, Reactions, Polls, No-Quote Forward & Visual Edit Diff live!".into(),
             ),
+            pinned_message_id: Some(201),
+            draft_text: None,
             unread_count: 7,
             last_sender_prefix: Some("Elena".into()),
             last_is_outgoing: false,
@@ -61,6 +67,8 @@ pub fn seed_demo_sandbox(store: &ArchiveStore) -> anyhow::Result<Vec<ChatSummary
             avatar_path: None,
             member_count: Some(1240),
             pinned_message: Some("Licensed under GNU GPLv3 — open source pure Rust.".into()),
+            pinned_message_id: Some(301),
+            draft_text: None,
             unread_count: 0,
             last_sender_prefix: None,
             last_is_outgoing: true,
@@ -80,6 +88,8 @@ pub fn seed_demo_sandbox(store: &ArchiveStore) -> anyhow::Result<Vec<ChatSummary
             avatar_path: None,
             member_count: None,
             pinned_message: None,
+            pinned_message_id: None,
+            draft_text: None,
             unread_count: 0,
             last_sender_prefix: None,
             last_is_outgoing: true,
@@ -99,6 +109,8 @@ pub fn seed_demo_sandbox(store: &ArchiveStore) -> anyhow::Result<Vec<ChatSummary
             avatar_path: None,
             member_count: None,
             pinned_message: None,
+            pinned_message_id: None,
+            draft_text: None,
             unread_count: 0,
             last_sender_prefix: Some("You".into()),
             last_is_outgoing: true,
@@ -120,6 +132,8 @@ pub fn seed_demo_sandbox(store: &ArchiveStore) -> anyhow::Result<Vec<ChatSummary
             pinned_message: Some(
                 "All students: safety guidelines were sent to corporate Outlook email.".into(),
             ),
+            pinned_message_id: Some(601),
+            draft_text: None,
             unread_count: 12,
             last_sender_prefix: Some("Nurali".into()),
             last_is_outgoing: false,
@@ -140,6 +154,8 @@ pub fn seed_demo_sandbox(store: &ArchiveStore) -> anyhow::Result<Vec<ChatSummary
             avatar_path: None,
             member_count: Some(18400),
             pinned_message: None,
+            pinned_message_id: None,
+            draft_text: None,
             unread_count: 14,
             last_sender_prefix: None,
             last_is_outgoing: false,
@@ -159,6 +175,8 @@ pub fn seed_demo_sandbox(store: &ArchiveStore) -> anyhow::Result<Vec<ChatSummary
             avatar_path: None,
             member_count: Some(6420),
             pinned_message: Some("Use #rust #python #backend tags when posting openings.".into()),
+            pinned_message_id: Some(802),
+            draft_text: None,
             unread_count: 9,
             last_sender_prefix: Some("HR Bot".into()),
             last_is_outgoing: false,
@@ -178,6 +196,8 @@ pub fn seed_demo_sandbox(store: &ArchiveStore) -> anyhow::Result<Vec<ChatSummary
             avatar_path: None,
             member_count: Some(9320),
             pinned_message: None,
+            pinned_message_id: None,
+            draft_text: None,
             unread_count: 4,
             last_sender_prefix: None,
             last_is_outgoing: false,
@@ -197,6 +217,8 @@ pub fn seed_demo_sandbox(store: &ArchiveStore) -> anyhow::Result<Vec<ChatSummary
             avatar_path: None,
             member_count: Some(1150),
             pinned_message: None,
+            pinned_message_id: None,
+            draft_text: None,
             unread_count: 0,
             last_sender_prefix: Some("Admin".into()),
             last_is_outgoing: false,
@@ -303,12 +325,83 @@ pub fn seed_demo_sandbox(store: &ArchiveStore) -> anyhow::Result<Vec<ChatSummary
             sender_name: "Elena K.".into(),
             sender_id: Some(77),
             text: "Zero-GC MTProto client runs at 14 MB RAM with ACID redb message archival!".into(),
+            reactions: vec![
+                ReactionEntry { emoji: "🔥".into(), count: 6, chosen: true },
+                ReactionEntry { emoji: "👍".into(), count: 4, chosen: false },
+                ReactionEntry { emoji: "🦀".into(), count: 3, chosen: false },
+            ],
             timestamp: now - 320,
             reply_to_msg_id: Some(201),
             edit_history: vec![EditRevision {
                 previous_text: "Zero-GC MTProto client runs at 18 MB RAM!".into(),
                 edited_at: now - 300,
             }],
+            ..Default::default()
+        },
+        {
+            let (plain, ents) = parse_outgoing_markdown(
+                "Check out **OnRustGram** `v0.6.0` — ||secret ghost spoiler|| and source at https://github.com/HanoiClown/OnRustGram\n```rust\nlet ghost = GhostSettings { mark_read_after_reply: true, ..Default::default() };\n```",
+            );
+            StoredMessage {
+                chat_id: -900_002,
+                msg_id: 205,
+                sender_name: "Elena K.".into(),
+                sender_id: Some(77),
+                text: plain,
+                entities: ents,
+                reactions: vec![
+                    ReactionEntry { emoji: "❤️".into(), count: 5, chosen: false },
+                ],
+                webpage: Some(WebPagePreview {
+                    url: "https://github.com/HanoiClown/OnRustGram".into(),
+                    display_url: "github.com/HanoiClown/OnRustGram".into(),
+                    site_name: Some("GitHub".into()),
+                    title: Some("HanoiClown/OnRustGram — Pure Rust Desktop Telegram Client".into()),
+                    description: Some("Night Mode UI, Ghost Mode, Anti-Delete Media Vault, Edit Diffs & MTProto in pure Rust (GPLv3).".into()),
+                }),
+                timestamp: now - 210,
+                ..Default::default()
+            }
+        },
+        StoredMessage {
+            chat_id: -900_002,
+            msg_id: 206,
+            sender_name: "Dmitry".into(),
+            sender_id: Some(88),
+            text: String::new(),
+            media_badge: Some("[Poll]".into()),
+            poll: Some(PollData {
+                poll_id: 900_206,
+                question: "Which OnRustGram v0.6 feature do you use most?".into(),
+                options: vec![
+                    PollOptionData {
+                        text: "Ghost Mode + Mark Read After Reply".into(),
+                        option_bytes: vec![b'0'],
+                        voters: 14,
+                        chosen: false,
+                        correct: false,
+                    },
+                    PollOptionData {
+                        text: "Anti-Delete Vault & Word-Diff Edits".into(),
+                        option_bytes: vec![b'1'],
+                        voters: 11,
+                        chosen: false,
+                        correct: false,
+                    },
+                    PollOptionData {
+                        text: "No-Quote Anonymous Forward".into(),
+                        option_bytes: vec![b'2'],
+                        voters: 7,
+                        chosen: false,
+                        correct: false,
+                    },
+                ],
+                total_voters: 32,
+                closed: false,
+                quiz: false,
+                multiple_choice: false,
+            }),
+            timestamp: now - 150,
             ..Default::default()
         },
         StoredMessage {

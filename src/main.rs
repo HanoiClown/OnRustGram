@@ -4,6 +4,7 @@ mod demo;
 mod i18n;
 mod icons;
 mod models;
+mod richtext;
 mod session;
 mod storage;
 mod telegram;

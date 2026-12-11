@@ -6,7 +6,10 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 
-use crate::models::{AppConfig, ChatKind, ChatSummary, EditRevision, StoredMessage, now_unix};
+use crate::models::{
+    AppConfig, ChatKind, ChatSummary, EditRevision, PollData, ReactionEntry, StoredMessage,
+    now_unix,
+};
 
 const CONFIG_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("config");
 const CHATS_TABLE: TableDefinition<i64, &[u8]> = TableDefinition::new("chats");
@@ -80,6 +83,12 @@ impl ArchiveStore {
                     if chat.pinned_message.is_none() {
                         chat.pinned_message = existing.pinned_message;
                     }
+                    if chat.pinned_message_id.is_none() {
+                        chat.pinned_message_id = existing.pinned_message_id;
+                    }
+                    if chat.draft_text.is_none() {
+                        chat.draft_text = existing.draft_text;
+                    }
                     if chat.avatar_path.is_none() {
                         chat.avatar_path = existing.avatar_path;
                     }
@@ -135,10 +144,11 @@ impl ArchiveStore {
                 incoming.deleted_at = prev.deleted_at.or(incoming.deleted_at);
                 let mut history = prev.edit_history;
 
+                let text_unchanged = incoming.text == prev.text;
                 if save_edit_history
                     && !prev.text.is_empty()
                     && !incoming.text.is_empty()
-                    && prev.text != incoming.text
+                    && !text_unchanged
                 {
                     let duplicate_last = history
                         .last()
@@ -166,6 +176,24 @@ impl ArchiveStore {
                 }
                 if incoming.attachment_size.is_none() {
                     incoming.attachment_size = prev.attachment_size;
+                }
+                if incoming.entities.is_empty() && text_unchanged {
+                    incoming.entities = prev.entities;
+                }
+                if incoming.reactions.is_empty() {
+                    incoming.reactions = prev.reactions;
+                }
+                if incoming.poll.is_none() {
+                    incoming.poll = prev.poll;
+                }
+                if incoming.webpage.is_none() {
+                    incoming.webpage = prev.webpage;
+                }
+                if incoming.grouped_id.is_none() {
+                    incoming.grouped_id = prev.grouped_id;
+                }
+                if incoming.forwarded_from.is_none() {
+                    incoming.forwarded_from = prev.forwarded_from;
                 }
             }
 
@@ -323,7 +351,12 @@ impl ArchiveStore {
         Ok(())
     }
 
-    pub fn set_chat_pinned_message(&self, chat_id: i64, pinned: Option<String>) -> Result<()> {
+    pub fn set_chat_pinned_message_with_id(
+        &self,
+        chat_id: i64,
+        pinned_id: Option<i32>,
+        pinned: Option<String>,
+    ) -> Result<()> {
         let write_txn = self.db.begin_write()?;
         {
             let mut table = write_txn.open_table(CHATS_TABLE)?;
@@ -332,12 +365,119 @@ impl ArchiveStore {
                 .and_then(|g| serde_json::from_slice::<ChatSummary>(g.value()).ok());
             if let Some(mut chat) = existing {
                 chat.pinned_message = pinned;
+                if pinned_id.is_some() {
+                    chat.pinned_message_id = pinned_id;
+                }
                 let bytes = serde_json::to_vec(&chat)?;
                 table.insert(chat_id, bytes.as_slice())?;
             }
         }
         write_txn.commit()?;
         Ok(())
+    }
+
+    pub fn set_chat_draft(&self, chat_id: i64, draft: Option<String>) -> Result<()> {
+        let cleaned = draft.and_then(|d| if d.trim().is_empty() { None } else { Some(d) });
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(CHATS_TABLE)?;
+            let existing = table
+                .get(chat_id)?
+                .and_then(|g| serde_json::from_slice::<ChatSummary>(g.value()).ok());
+            if let Some(mut chat) = existing {
+                if chat.draft_text != cleaned {
+                    chat.draft_text = cleaned;
+                    let bytes = serde_json::to_vec(&chat)?;
+                    table.insert(chat_id, bytes.as_slice())?;
+                }
+            }
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
+    pub fn update_message_reactions(
+        &self,
+        chat_id: i64,
+        msg_id: i32,
+        reactions: Vec<ReactionEntry>,
+    ) -> Result<()> {
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(MESSAGES_TABLE)?;
+            let key = (chat_id, msg_id);
+            let existing = table
+                .get(key)?
+                .and_then(|g| serde_json::from_slice::<StoredMessage>(g.value()).ok());
+            if let Some(mut msg) = existing {
+                msg.reactions = reactions;
+                let bytes = serde_json::to_vec(&msg)?;
+                table.insert(key, bytes.as_slice())?;
+            }
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
+    pub fn update_message_poll(&self, chat_id: i64, msg_id: i32, poll: PollData) -> Result<()> {
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(MESSAGES_TABLE)?;
+            let key = (chat_id, msg_id);
+            let existing = table
+                .get(key)?
+                .and_then(|g| serde_json::from_slice::<StoredMessage>(g.value()).ok());
+            if let Some(mut msg) = existing {
+                msg.poll = Some(poll);
+                let bytes = serde_json::to_vec(&msg)?;
+                table.insert(key, bytes.as_slice())?;
+            }
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
+    /// Global Forensic Feed: every locally preserved deleted or edited message across all chats,
+    /// sorted newest event first.
+    pub fn list_forensic_messages(&self) -> Result<Vec<(i64, String, StoredMessage)>> {
+        let read_txn = self.db.begin_read()?;
+        let chat_table = read_txn.open_table(CHATS_TABLE)?;
+        let mut titles = std::collections::HashMap::<i64, String>::new();
+        for entry in chat_table.iter()? {
+            let (k, v) = entry?;
+            if let Ok(c) = serde_json::from_slice::<ChatSummary>(v.value()) {
+                titles.insert(k.value(), c.title);
+            }
+        }
+
+        let msg_table = read_txn.open_table(MESSAGES_TABLE)?;
+        let mut items = Vec::new();
+        for entry in msg_table.iter()? {
+            let (_k, v) = entry?;
+            if let Ok(msg) = serde_json::from_slice::<StoredMessage>(v.value()) {
+                if msg.is_deleted || !msg.edit_history.is_empty() {
+                    let title = titles
+                        .get(&msg.chat_id)
+                        .cloned()
+                        .unwrap_or_else(|| format!("Chat {}", msg.chat_id));
+                    items.push((msg.chat_id, title, msg));
+                }
+            }
+        }
+        items.sort_by(|a, b| {
+            let ta = a
+                .2
+                .deleted_at
+                .or_else(|| a.2.edit_history.last().map(|r| r.edited_at))
+                .unwrap_or(a.2.timestamp);
+            let tb = b
+                .2
+                .deleted_at
+                .or_else(|| b.2.edit_history.last().map(|r| r.edited_at))
+                .unwrap_or(b.2.timestamp);
+            tb.cmp(&ta)
+        });
+        Ok(items)
     }
 
     pub fn set_chat_avatar(&self, chat_id: i64, avatar_path: String) -> Result<()> {
@@ -682,6 +822,61 @@ mod tests {
         let remaining = store.list_chats().unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].peer_id, 514_883_319);
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn drafts_reactions_and_forensic_feed_work_together() {
+        let path = temp_db_path("phase_b_features");
+        let store = ArchiveStore::open(&path).unwrap();
+
+        let chat = ChatSummary {
+            peer_id: 777,
+            title: "Forensic Chat".into(),
+            ..Default::default()
+        };
+        store.upsert_chat(chat).unwrap();
+        store.set_chat_draft(777, Some("Unsent draft".into())).unwrap();
+        assert_eq!(
+            store.list_chats().unwrap()[0].draft_text.as_deref(),
+            Some("Unsent draft")
+        );
+
+        let msg = StoredMessage {
+            chat_id: 777,
+            msg_id: 1,
+            sender_name: "Alice".into(),
+            text: "First version".into(),
+            timestamp: 1000,
+            ..Default::default()
+        };
+        store.upsert_message(msg.clone(), true).unwrap();
+
+        let mut edited = msg;
+        edited.text = "Second version".into();
+        store.upsert_message(edited, true).unwrap();
+
+        store
+            .update_message_reactions(
+                777,
+                1,
+                vec![ReactionEntry {
+                    emoji: "🔥".into(),
+                    count: 3,
+                    chosen: true,
+                }],
+            )
+            .unwrap();
+
+        let loaded = store.get_messages(777).unwrap();
+        assert_eq!(loaded[0].reactions.len(), 1);
+        assert_eq!(loaded[0].reactions[0].count, 3);
+
+        let feed = store.list_forensic_messages().unwrap();
+        assert_eq!(feed.len(), 1);
+        assert_eq!(feed[0].1, "Forensic Chat");
+        assert_eq!(feed[0].2.edit_history.len(), 1);
 
         let _ = fs::remove_file(path);
     }
