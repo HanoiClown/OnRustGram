@@ -80,6 +80,9 @@ impl ArchiveStore {
                     if chat.pinned_message.is_none() {
                         chat.pinned_message = existing.pinned_message;
                     }
+                    if chat.avatar_path.is_none() {
+                        chat.avatar_path = existing.avatar_path;
+                    }
                 }
             }
             let bytes = serde_json::to_vec(&chat)?;
@@ -335,6 +338,49 @@ impl ArchiveStore {
         }
         write_txn.commit()?;
         Ok(())
+    }
+
+    pub fn set_chat_avatar(&self, chat_id: i64, avatar_path: String) -> Result<()> {
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(CHATS_TABLE)?;
+            let existing = table
+                .get(chat_id)?
+                .and_then(|g| serde_json::from_slice::<ChatSummary>(g.value()).ok());
+            if let Some(mut chat) = existing {
+                chat.avatar_path = Some(avatar_path);
+                let bytes = serde_json::to_vec(&chat)?;
+                table.insert(chat_id, bytes.as_slice())?;
+            }
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
+    /// Removes seeded offline demo sandbox chats and their messages when signing into a real
+    /// Telegram account so only real chats appear.
+    pub fn purge_demo_sandbox(&self) -> Result<usize> {
+        let mut removed = 0usize;
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut chat_table = write_txn.open_table(CHATS_TABLE)?;
+            let mut msg_table = write_txn.open_table(MESSAGES_TABLE)?;
+            for &demo_id in crate::models::DEMO_PEER_IDS {
+                if chat_table.remove(demo_id)?.is_some() {
+                    removed += 1;
+                }
+                let mut keys_to_remove = Vec::new();
+                for entry in msg_table.range((demo_id, i32::MIN)..=(demo_id, i32::MAX))? {
+                    let (k, _) = entry?;
+                    keys_to_remove.push(k.value());
+                }
+                for key in keys_to_remove {
+                    let _ = msg_table.remove(key)?;
+                }
+            }
+        }
+        write_txn.commit()?;
+        Ok(removed)
     }
 
     pub fn update_message_attachment(
@@ -608,6 +654,34 @@ mod tests {
         assert_eq!(loaded[0].attachment_name.as_deref(), Some("report.pdf"));
         assert_eq!(loaded[0].attachment_size, Some(48_120));
         assert_eq!(loaded[0].edit_history.len(), 1);
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn purge_demo_sandbox_removes_only_demo_chats() {
+        let path = temp_db_path("purge_demo");
+        let store = ArchiveStore::open(&path).unwrap();
+
+        let demo_chat = ChatSummary {
+            peer_id: 900_001,
+            title: "Alex Mercer".into(),
+            ..Default::default()
+        };
+        let real_chat = ChatSummary {
+            peer_id: 514_883_319,
+            title: "Real Friend".into(),
+            ..Default::default()
+        };
+        store.upsert_chat(demo_chat).unwrap();
+        store.upsert_chat(real_chat).unwrap();
+
+        let removed = store.purge_demo_sandbox().unwrap();
+        assert_eq!(removed, 1);
+
+        let remaining = store.list_chats().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].peer_id, 514_883_319);
 
         let _ = fs::remove_file(path);
     }

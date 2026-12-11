@@ -15,7 +15,7 @@ use crate::icons::{
 use crate::models::{
     AppConfig, AuthStage, CallLogEntry, ChatFolderTab, ChatKind, ChatSummary, ContactEntry,
     StoredMessage, dc_location_label, format_file_size, format_time_full, format_time_hms,
-    format_time_short, initials_for, is_image_path, now_unix,
+    format_time_short, initials_for, is_image_path, is_text_previewable_path, now_unix,
 };
 use crate::session::FileSession;
 use crate::storage::ArchiveStore;
@@ -173,10 +173,16 @@ pub struct OnRustGramApp {
     contacts: Vec<ContactEntry>,
     calls: Vec<CallLogEntry>,
 
-    // Attachments & inline image cache
+    // Attachments, inline previews, avatars & viewers
     pending_attachments: Vec<PendingAttachment>,
     image_textures: HashMap<String, egui::TextureHandle>,
+    lightbox_textures: HashMap<String, egui::TextureHandle>,
+    avatar_textures: HashMap<String, egui::TextureHandle>,
     failed_image_paths: HashSet<String>,
+    text_preview_cache: HashMap<String, (String, usize)>,
+    lightbox_image: Option<(String, String)>,
+    lightbox_zoom: f32,
+    text_viewer: Option<(String, String, String)>,
 
     // Search, composer & filters
     chat_search: String,
@@ -214,8 +220,10 @@ impl OnRustGramApp {
         let (cmd_tx, evt_rx) = spawn_telegram_backend(
             &runtime,
             store.clone(),
+            data_dir.clone(),
             session_path,
             config.ghost.clone(),
+            config.auto_download_photos,
             cc.egui_ctx.clone(),
         );
 
@@ -288,7 +296,13 @@ impl OnRustGramApp {
             calls: demo_calls(),
             pending_attachments: Vec::new(),
             image_textures: HashMap::new(),
+            lightbox_textures: HashMap::new(),
+            avatar_textures: HashMap::new(),
             failed_image_paths: HashSet::new(),
+            text_preview_cache: HashMap::new(),
+            lightbox_image: None,
+            lightbox_zoom: 1.0,
+            text_viewer: None,
             chat_search: String::new(),
             focus_chat_search: false,
             contacts_search: String::new(),
@@ -375,6 +389,11 @@ impl OnRustGramApp {
                     }
                 }
                 BackendEvent::DialogsUpdated(chats) => {
+                    if let Some(sel) = self.selected_chat_id {
+                        if !chats.iter().any(|c| c.peer_id == sel) {
+                            self.selected_chat_id = None;
+                        }
+                    }
                     self.chats = chats;
                 }
                 BackendEvent::ContactsUpdated(contacts) => {
@@ -408,6 +427,9 @@ impl OnRustGramApp {
         let _ = self
             .cmd_tx
             .send(BackendCommand::UpdateGhostSettings(self.config.ghost.clone()));
+        let _ = self
+            .cmd_tx
+            .send(BackendCommand::UpdateAutoDownload(self.config.auto_download_photos));
     }
 
     fn select_chat(&mut self, chat: ChatSummary) {
@@ -572,6 +594,127 @@ impl OnRustGramApp {
                 self.failed_image_paths.insert(path_str.to_string());
                 None
             }
+        }
+    }
+
+    fn get_or_load_lightbox_texture(
+        &mut self,
+        ctx: &egui::Context,
+        path_str: &str,
+    ) -> Option<egui::TextureHandle> {
+        if let Some(tex) = self.lightbox_textures.get(path_str) {
+            return Some(tex.clone());
+        }
+        let path = std::path::Path::new(path_str);
+        if !path.is_file() {
+            return None;
+        }
+        let img = image::open(path).ok()?;
+        let resized = img.thumbnail(1600, 1200).to_rgba8();
+        let size = [resized.width() as usize, resized.height() as usize];
+        let color_image = egui::ColorImage::from_rgba_unmultiplied(size, resized.as_raw());
+        let handle = ctx.load_texture(
+            format!("lb_{path_str}"),
+            color_image,
+            egui::TextureOptions::LINEAR,
+        );
+        self.lightbox_textures
+            .insert(path_str.to_string(), handle.clone());
+        Some(handle)
+    }
+
+    fn get_or_load_avatar_texture(
+        &mut self,
+        ctx: &egui::Context,
+        path_str: &str,
+    ) -> Option<egui::TextureHandle> {
+        if let Some(tex) = self.avatar_textures.get(path_str) {
+            return Some(tex.clone());
+        }
+        if self.failed_image_paths.contains(path_str) {
+            return None;
+        }
+        let path = std::path::Path::new(path_str);
+        if !path.is_file() {
+            return None;
+        }
+        match image::open(path) {
+            Ok(img) => {
+                let mut sq = img.resize_to_fill(88, 88, image::imageops::FilterType::Triangle).to_rgba8();
+                let center = 43.5f32;
+                let radius_sq = 43.0f32 * 43.0f32;
+                for (x, y, px) in sq.enumerate_pixels_mut() {
+                    let dx = x as f32 - center;
+                    let dy = y as f32 - center;
+                    if dx * dx + dy * dy > radius_sq {
+                        px[3] = 0;
+                    }
+                }
+                let color_image = egui::ColorImage::from_rgba_unmultiplied([88, 88], sq.as_raw());
+                let handle = ctx.load_texture(
+                    format!("av_{path_str}"),
+                    color_image,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.avatar_textures
+                    .insert(path_str.to_string(), handle.clone());
+                Some(handle)
+            }
+            Err(_) => {
+                self.failed_image_paths.insert(path_str.to_string());
+                None
+            }
+        }
+    }
+
+    fn get_or_load_text_preview(&mut self, path_str: &str) -> Option<(String, usize)> {
+        if let Some(cached) = self.text_preview_cache.get(path_str) {
+            return Some(cached.clone());
+        }
+        let path = std::path::Path::new(path_str);
+        if !path.is_file() || !is_text_previewable_path(path) {
+            return None;
+        }
+        let bytes = std::fs::read(path).ok()?;
+        let cap = bytes.len().min(65_536);
+        let text = String::from_utf8_lossy(&bytes[..cap]);
+        let all_lines: Vec<&str> = text.lines().collect();
+        let total_lines = all_lines.len().max(1);
+        let preview = all_lines
+            .iter()
+            .take(12)
+            .map(|l| truncate_str(l, 72))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let entry = (preview, total_lines);
+        self.text_preview_cache
+            .insert(path_str.to_string(), entry.clone());
+        Some(entry)
+    }
+
+    fn paste_clipboard_image(&mut self) -> bool {
+        let Ok(mut cb) = arboard::Clipboard::new() else {
+            return false;
+        };
+        let Ok(img_data) = cb.get_image() else {
+            return false;
+        };
+        let Some(rgba) = image::RgbaImage::from_raw(
+            img_data.width as u32,
+            img_data.height as u32,
+            img_data.bytes.into_owned(),
+        ) else {
+            return false;
+        };
+        let clip_dir = self.data_dir.join("cache").join("clipboard");
+        let _ = std::fs::create_dir_all(&clip_dir);
+        let file = clip_dir.join(format!("screenshot_{}.png", now_unix()));
+        if rgba.save(&file).is_ok() {
+            self.queue_attachment_paths(vec![file]);
+            self.toast = Some(("Pasted screenshot from clipboard!".into(), false));
+            true
+        } else {
+            false
         }
     }
 
@@ -1120,9 +1263,15 @@ impl OnRustGramApp {
                             });
                         }
 
+                        let sidebar_ctx = ui.ctx().clone();
                         for chat in filtered {
                             let is_selected = self.selected_chat_id == Some(chat.peer_id);
-                            let resp = self.paint_dialog_row(ui, &chat, is_selected, pal);
+                            let av_tex = chat
+                                .avatar_path
+                                .as_deref()
+                                .and_then(|p| self.get_or_load_avatar_texture(&sidebar_ctx, p));
+                            let resp =
+                                self.paint_dialog_row(ui, &chat, is_selected, pal, av_tex.as_ref());
                             if resp.clicked() {
                                 clicked_chat = Some(chat.clone());
                             }
@@ -1254,6 +1403,7 @@ impl OnRustGramApp {
         chat: &ChatSummary,
         selected: bool,
         pal: TgPalette,
+        avatar_tex: Option<&egui::TextureHandle>,
     ) -> egui::Response {
         let row_h = 62.0;
         let width = ui.available_width();
@@ -1276,6 +1426,14 @@ impl OnRustGramApp {
                 painter,
                 Rect::from_center_size(av_center, Vec2::splat(20.0)),
                 Icon::Bookmark,
+                Color32::WHITE,
+            );
+        } else if let Some(tex) = avatar_tex {
+            let av_rect = Rect::from_center_size(av_center, Vec2::splat(44.0));
+            painter.image(
+                tex.id(),
+                av_rect,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
                 Color32::WHITE,
             );
         } else {
@@ -2042,6 +2200,8 @@ impl OnRustGramApp {
                 let mut pending_edit: Option<(i32, String)> = None;
                 let mut pending_download_id: Option<i32> = None;
                 let mut pending_open_path: Option<String> = None;
+                let mut pending_lightbox: Option<(String, String)> = None;
+                let mut pending_text_view: Option<(String, String)> = None;
 
                 egui::CentralPanel::default()
                     .frame(
@@ -2080,11 +2240,18 @@ impl OnRustGramApp {
                                     let key = (msg.chat_id, msg.msg_id);
                                     let sender_col = sender_color_for(&msg.sender_name);
 
-                                    // Pre-load inline photo texture before entering closure
+                                    // Pre-load inline photo texture & text-file preview before entering closure
                                     let inline_tex = if msg.attachment_is_image {
                                         msg.attachment_path.as_deref().and_then(|p| {
                                             self.get_or_load_image_texture(&ctx_for_imgs, p)
                                         })
+                                    } else {
+                                        None
+                                    };
+                                    let inline_text_preview = if inline_tex.is_none() {
+                                        msg.attachment_path
+                                            .as_deref()
+                                            .and_then(|p| self.get_or_load_text_preview(p))
                                     } else {
                                         None
                                     };
@@ -2183,7 +2350,7 @@ impl OnRustGramApp {
                                                             ui.add_space(3.0);
                                                         }
 
-                                                        // Inline Photo Preview OR Telegram Document / Download Card
+                                                        // Inline Photo Preview (click -> fullscreen Lightbox) OR Inline Text/Code Preview OR Document Card
                                                         if let Some(tex) = &inline_tex {
                                                             let orig = tex.resolution_vec2();
                                                             let scale = (280.0 / orig.x.max(1.0))
@@ -2199,16 +2366,135 @@ impl OnRustGramApp {
                                                                     .sense(Sense::click()),
                                                             );
                                                             if img_resp
-                                                                .on_hover_text(tr.open_file)
+                                                                .on_hover_text("Click to zoom in Lightbox")
                                                                 .clicked()
                                                             {
                                                                 if let Some(p) =
                                                                     &msg.attachment_path
                                                                 {
-                                                                    pending_open_path =
-                                                                        Some(p.clone());
+                                                                    pending_lightbox = Some((
+                                                                        p.clone(),
+                                                                        msg.text.clone(),
+                                                                    ));
                                                                 }
                                                             }
+                                                            ui.add_space(4.0);
+                                                        } else if let Some((preview_body, total_lines)) =
+                                                            &inline_text_preview
+                                                        {
+                                                            let fname = msg
+                                                                .attachment_name
+                                                                .as_deref()
+                                                                .unwrap_or("file.txt");
+                                                            let size_str = msg
+                                                                .attachment_size
+                                                                .map(format_file_size)
+                                                                .unwrap_or_default();
+                                                            Frame::new()
+                                                                .fill(pal.chat_canvas)
+                                                                .stroke(Stroke::new(
+                                                                    1.0,
+                                                                    pal.search_fill,
+                                                                ))
+                                                                .corner_radius(CornerRadius::same(8))
+                                                                .inner_margin(Margin::symmetric(
+                                                                    9, 7,
+                                                                ))
+                                                                .show(ui, |ui| {
+                                                                    ui.horizontal(|ui| {
+                                                                        let (dr, _) = ui
+                                                                            .allocate_exact_size(
+                                                                                Vec2::splat(16.0),
+                                                                                Sense::hover(),
+                                                                            );
+                                                                        paint_icon(
+                                                                            ui.painter(),
+                                                                            dr,
+                                                                            Icon::Document,
+                                                                            pal.accent,
+                                                                        );
+                                                                        ui.label(
+                                                                            RichText::new(
+                                                                                truncate_str(
+                                                                                    fname, 28,
+                                                                                ),
+                                                                            )
+                                                                            .size(12.0)
+                                                                            .strong()
+                                                                            .color(pal.accent),
+                                                                        );
+                                                                        ui.label(
+                                                                            RichText::new(format!(
+                                                                                "{total_lines} lines · {size_str}"
+                                                                            ))
+                                                                            .size(10.5)
+                                                                            .color(
+                                                                                pal.text_secondary,
+                                                                            ),
+                                                                        );
+                                                                        if ui
+                                                                            .small_button("View")
+                                                                            .clicked()
+                                                                        {
+                                                                            if let Some(p) =
+                                                                                &msg.attachment_path
+                                                                            {
+                                                                                pending_text_view =
+                                                                                    Some((
+                                                                                        fname.to_string(),
+                                                                                        p.clone(),
+                                                                                    ));
+                                                                            }
+                                                                        }
+                                                                        if ui
+                                                                            .small_button(tr.copy)
+                                                                            .clicked()
+                                                                        {
+                                                                            if let Some(p) =
+                                                                                &msg.attachment_path
+                                                                            {
+                                                                                if let Ok(full) =
+                                                                                    std::fs::read_to_string(p)
+                                                                                {
+                                                                                    ui.ctx()
+                                                                                        .copy_text(
+                                                                                            full,
+                                                                                        );
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    });
+                                                                    ui.add_space(4.0);
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            RichText::new(
+                                                                                preview_body,
+                                                                            )
+                                                                            .font(
+                                                                                FontId::monospace(
+                                                                                    11.3,
+                                                                                ),
+                                                                            )
+                                                                            .color(
+                                                                                pal.text_primary,
+                                                                            ),
+                                                                        )
+                                                                        .wrap(),
+                                                                    );
+                                                                    if *total_lines > 12 {
+                                                                        ui.label(
+                                                                            RichText::new(format!(
+                                                                                "... ({} more lines — click View)",
+                                                                                total_lines - 12
+                                                                            ))
+                                                                            .size(10.5)
+                                                                            .italics()
+                                                                            .color(
+                                                                                pal.text_secondary,
+                                                                            ),
+                                                                        );
+                                                                    }
+                                                                });
                                                             ui.add_space(4.0);
                                                         } else if msg.attachment_name.is_some()
                                                             || msg.attachment_path.is_some()
@@ -2639,6 +2925,17 @@ impl OnRustGramApp {
                 if let Some(path_str) = pending_open_path {
                     open_path_in_os(std::path::Path::new(&path_str));
                 }
+                if let Some((img_path, caption)) = pending_lightbox {
+                    self.lightbox_zoom = 1.0;
+                    self.lightbox_image = Some((img_path, caption));
+                }
+                if let Some((fname, fpath)) = pending_text_view {
+                    if let Ok(bytes) = std::fs::read(&fpath) {
+                        let cap = bytes.len().min(512 * 1024);
+                        let content = String::from_utf8_lossy(&bytes[..cap]).into_owned();
+                        self.text_viewer = Some((fname, fpath, content));
+                    }
+                }
             });
     }
 
@@ -2936,7 +3233,7 @@ impl OnRustGramApp {
                                         .add(
                                             egui::Button::new(
                                                 RichText::new(format!(
-                                                    "Version 0.4.0 x64 – {}",
+                                                    "Version 0.5.0 x64 – {}",
                                                     tr.about
                                                 ))
                                                 .size(11.5)
@@ -3703,7 +4000,7 @@ impl OnRustGramApp {
                                             .inner_margin(Margin::symmetric(22, 16))
                                             .show(ui, |ui| {
                                                 ui.label(
-                                                    RichText::new("OnRustGram v0.4.0")
+                                                    RichText::new("OnRustGram v0.5.0")
                                                         .size(16.0)
                                                         .strong()
                                                         .color(pal.text_primary),
@@ -5344,22 +5641,345 @@ impl OnRustGramApp {
                     });
             });
     }
+    // ─── In-App Fullscreen Image Lightbox Viewer ────────────────────────────────
+
+    fn render_lightbox_overlay(&mut self, ctx: &egui::Context) {
+        let Some((path_str, caption)) = self.lightbox_image.clone() else {
+            return;
+        };
+        let pal = self.palette();
+        let screen = ctx.content_rect();
+
+        // Collect all local photos in current chat for ← / → gallery navigation
+        let gallery: Vec<(String, String)> = self
+            .selected_chat_id
+            .and_then(|cid| self.messages_by_chat.get(&cid))
+            .map(|msgs| {
+                msgs.iter()
+                    .filter(|m| m.attachment_is_image)
+                    .filter_map(|m| {
+                        m.attachment_path
+                            .as_ref()
+                            .map(|p| (p.clone(), m.text.clone()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let cur_idx = gallery.iter().position(|(p, _)| p == &path_str);
+
+        let (esc, left, right, scroll_y) = ctx.input(|i| {
+            (
+                i.key_pressed(Key::Escape),
+                i.key_pressed(Key::ArrowLeft),
+                i.key_pressed(Key::ArrowRight),
+                i.smooth_scroll_delta.y,
+            )
+        });
+        if esc {
+            self.lightbox_image = None;
+            return;
+        }
+        if scroll_y.abs() > 1.0 {
+            let factor = if scroll_y > 0.0 { 1.12 } else { 0.89 };
+            self.lightbox_zoom = (self.lightbox_zoom * factor).clamp(0.4, 4.0);
+        }
+        if left {
+            if let Some(i) = cur_idx.filter(|&i| i > 0) {
+                self.lightbox_image = Some(gallery[i - 1].clone());
+                self.lightbox_zoom = 1.0;
+                return;
+            }
+        }
+        if right {
+            if let Some(i) = cur_idx.filter(|&i| i + 1 < gallery.len()) {
+                self.lightbox_image = Some(gallery[i + 1].clone());
+                self.lightbox_zoom = 1.0;
+                return;
+            }
+        }
+
+        let tex = self.get_or_load_lightbox_texture(ctx, &path_str);
+
+        Area::new(Id::unique("tg_lightbox_overlay"))
+            .order(Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (bg_rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    bg_rect,
+                    CornerRadius::ZERO,
+                    Color32::from_black_alpha(225),
+                );
+            });
+
+        Area::new(Id::unique("tg_lightbox_content"))
+            .order(Order::Tooltip)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(pal.sidebar_bg)
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        let max_img_w = (screen.width() - 120.0).clamp(320.0, 1080.0);
+                        let max_img_h = (screen.height() - 180.0).clamp(240.0, 640.0);
+
+                        // Top toolbar: gallery index, zoom controls, Copy Image, Save As, External, Close
+                        ui.horizontal(|ui| {
+                            if let Some(i) = cur_idx {
+                                if i > 0 && ui.small_button("◀ Prev").clicked() {
+                                    self.lightbox_image = Some(gallery[i - 1].clone());
+                                    self.lightbox_zoom = 1.0;
+                                }
+                                ui.label(
+                                    RichText::new(format!("{} / {}", i + 1, gallery.len()))
+                                        .size(12.0)
+                                        .color(pal.text_secondary),
+                                );
+                                if i + 1 < gallery.len() && ui.small_button("Next ▶").clicked() {
+                                    self.lightbox_image = Some(gallery[i + 1].clone());
+                                    self.lightbox_zoom = 1.0;
+                                }
+                            }
+                            ui.separator();
+                            if ui.small_button("−").clicked() {
+                                self.lightbox_zoom = (self.lightbox_zoom * 0.85).clamp(0.4, 4.0);
+                            }
+                            if ui
+                                .small_button(format!("{}%", (self.lightbox_zoom * 100.0) as u32))
+                                .clicked()
+                            {
+                                self.lightbox_zoom = 1.0;
+                            }
+                            if ui.small_button("+").clicked() {
+                                self.lightbox_zoom = (self.lightbox_zoom * 1.18).clamp(0.4, 4.0);
+                            }
+                            ui.separator();
+                            if ui.small_button("Copy Image").clicked() {
+                                if let Ok(img) = image::open(&path_str) {
+                                    let rgba = img.to_rgba8();
+                                    let data = arboard::ImageData {
+                                        width: rgba.width() as usize,
+                                        height: rgba.height() as usize,
+                                        bytes: std::borrow::Cow::Owned(rgba.into_raw()),
+                                    };
+                                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                                        if cb.set_image(data).is_ok() {
+                                            self.toast =
+                                                Some(("Copied image to clipboard.".into(), false));
+                                        }
+                                    }
+                                }
+                            }
+                            if ui.small_button("Save As...").clicked() {
+                                let default_name = std::path::Path::new(&path_str)
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("photo.png");
+                                if let Some(dest) = rfd::FileDialog::new()
+                                    .set_file_name(default_name)
+                                    .save_file()
+                                {
+                                    if std::fs::copy(&path_str, &dest).is_ok() {
+                                        self.toast = Some((
+                                            format!("Saved image to {}", dest.display()),
+                                            false,
+                                        ));
+                                    }
+                                }
+                            }
+                            if ui.small_button("Open External").clicked() {
+                                open_path_in_os(std::path::Path::new(&path_str));
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if icon_button(
+                                    ui,
+                                    Icon::Close,
+                                    22.0,
+                                    pal.icon_muted,
+                                    Color32::WHITE,
+                                )
+                                .clicked()
+                                {
+                                    self.lightbox_image = None;
+                                }
+                            });
+                        });
+
+                        ui.add_space(8.0);
+                        ScrollArea::both()
+                            .id_salt("tg_lightbox_scroll")
+                            .max_width(max_img_w)
+                            .max_height(max_img_h)
+                            .show(ui, |ui| {
+                                if let Some(t) = &tex {
+                                    let orig = t.resolution_vec2();
+                                    let fit = (max_img_w / orig.x.max(1.0))
+                                        .min(max_img_h / orig.y.max(1.0))
+                                        .min(1.0);
+                                    let disp = orig * fit * self.lightbox_zoom;
+                                    ui.add(
+                                        egui::Image::from_texture(t)
+                                            .fit_to_exact_size(disp)
+                                            .corner_radius(CornerRadius::same(6)),
+                                    );
+                                } else {
+                                    ui.label("Could not decode image file.");
+                                }
+                            });
+
+                        if !caption.is_empty() {
+                            ui.add_space(8.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&caption).size(13.0).color(pal.text_primary),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    });
+            });
+    }
+
+    // ─── In-App Text / Code File Full Viewer Modal ──────────────────────────────
+
+    fn render_text_viewer_modal(&mut self, ctx: &egui::Context) {
+        let Some((fname, fpath, content)) = self.text_viewer.clone() else {
+            return;
+        };
+        let pal = self.palette();
+        let screen = ctx.content_rect();
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.text_viewer = None;
+            return;
+        }
+
+        Area::new(Id::unique("tg_text_viewer_scrim"))
+            .order(Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(165));
+                if resp.clicked() {
+                    self.text_viewer = None;
+                }
+            });
+
+        Area::new(Id::unique("tg_text_viewer_modal"))
+            .order(Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                let modal_w = (screen.width() - 160.0).clamp(420.0, 780.0);
+                let modal_h = (screen.height() - 140.0).clamp(320.0, 560.0);
+                Frame::new()
+                    .fill(pal.sidebar_bg)
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::symmetric(18, 14))
+                    .show(ui, |ui| {
+                        ui.set_width(modal_w);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(&fname)
+                                    .size(15.0)
+                                    .strong()
+                                    .color(pal.text_primary),
+                            );
+                            ui.separator();
+                            if ui.small_button("Copy All").clicked() {
+                                ctx.copy_text(content.clone());
+                                self.toast =
+                                    Some((format!("Copied contents of {fname}."), false));
+                            }
+                            if ui.small_button("Save As...").clicked() {
+                                if let Some(dest) =
+                                    rfd::FileDialog::new().set_file_name(&fname).save_file()
+                                {
+                                    if std::fs::copy(&fpath, &dest).is_ok() {
+                                        self.toast = Some((
+                                            format!("Saved to {}", dest.display()),
+                                            false,
+                                        ));
+                                    }
+                                }
+                            }
+                            if ui.small_button("Open External").clicked() {
+                                open_path_in_os(std::path::Path::new(&fpath));
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if icon_button(
+                                    ui,
+                                    Icon::Close,
+                                    22.0,
+                                    pal.icon_muted,
+                                    Color32::WHITE,
+                                )
+                                .clicked()
+                                {
+                                    self.text_viewer = None;
+                                }
+                            });
+                        });
+                        ui.add_space(8.0);
+                        Frame::new()
+                            .fill(pal.chat_canvas)
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ScrollArea::both()
+                                    .id_salt("tg_text_viewer_scroll")
+                                    .max_height(modal_h - 60.0)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        for (idx, line) in content.lines().enumerate() {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(format!("{:>4} ", idx + 1))
+                                                        .font(FontId::monospace(11.5))
+                                                        .color(pal.text_secondary),
+                                                );
+                                                ui.label(
+                                                    RichText::new(line)
+                                                        .font(FontId::monospace(12.0))
+                                                        .color(pal.text_primary),
+                                                );
+                                            });
+                                        }
+                                    });
+                            });
+                    });
+            });
+    }
 }
 
 impl eframe::App for OnRustGramApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.drain_backend_events();
 
-        // Global Telegram Desktop keyboard shortcuts
-        let (ctrl_k, esc) = ui.ctx().input(|i| {
+        // Global Telegram Desktop keyboard shortcuts (Ctrl+K/F search, Ctrl+V image paste, Esc)
+        let (ctrl_k, ctrl_v, esc) = ui.ctx().input(|i| {
             let ck = i.modifiers.command && (i.key_pressed(Key::K) || i.key_pressed(Key::F));
-            (ck, i.key_pressed(Key::Escape))
+            let cv = i.modifiers.command && i.key_pressed(Key::V);
+            (ck, cv, i.key_pressed(Key::Escape))
         });
         if ctrl_k {
             self.viewing_archive = false;
             self.focus_chat_search = true;
         }
-        if esc && self.active_modal == ActiveModal::None && !self.drawer_open {
+        if ctrl_v
+            && self.selected_chat_id.is_some()
+            && self.active_modal == ActiveModal::None
+            && self.lightbox_image.is_none()
+            && self.text_viewer.is_none()
+        {
+            let _ = self.paste_clipboard_image();
+        }
+        if esc
+            && self.active_modal == ActiveModal::None
+            && self.lightbox_image.is_none()
+            && self.text_viewer.is_none()
+            && !self.drawer_open
+        {
             if self.emoji_picker_open {
                 self.emoji_picker_open = false;
             } else if self.editing_msg.is_some() {
@@ -5377,6 +5997,8 @@ impl eframe::App for OnRustGramApp {
         let ctx = ui.ctx().clone();
         self.render_drawer(&ctx);
         self.render_active_modal(&ctx);
+        self.render_lightbox_overlay(&ctx);
+        self.render_text_viewer_modal(&ctx);
     }
 }
 

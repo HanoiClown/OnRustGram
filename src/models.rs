@@ -153,6 +153,7 @@ pub struct ChatSummary {
     pub folder_id: i32,
     pub title: String,
     pub username: Option<String>,
+    pub avatar_path: Option<String>,
     pub member_count: Option<i32>,
     pub pinned_message: Option<String>,
     pub unread_count: i32,
@@ -174,6 +175,7 @@ impl Default for ChatSummary {
             folder_id: 0,
             title: String::new(),
             username: None,
+            avatar_path: None,
             member_count: None,
             pinned_message: None,
             unread_count: 0,
@@ -276,6 +278,62 @@ pub fn is_image_path(path: &std::path::Path) -> bool {
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"
     )
 }
+
+pub fn is_text_previewable_path(path: &std::path::Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "txt"
+            | "md"
+            | "markdown"
+            | "log"
+            | "json"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "csv"
+            | "xml"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "env"
+            | "rs"
+            | "py"
+            | "js"
+            | "ts"
+            | "tsx"
+            | "jsx"
+            | "c"
+            | "cpp"
+            | "h"
+            | "hpp"
+            | "go"
+            | "java"
+            | "kt"
+            | "cs"
+            | "sh"
+            | "ps1"
+            | "bat"
+            | "sql"
+            | "html"
+            | "css"
+    )
+}
+
+pub const DEMO_PEER_IDS: &[i64] = &[
+    900_001,
+    -900_002,
+    -1_000_000_900_003,
+    900_004,
+    900_005,
+    -900_006,
+    -1_000_000_910_001,
+    -910_002,
+    -1_000_000_910_003,
+    -910_004,
+];
 
 #[derive(Debug, Clone)]
 pub struct ContactEntry {

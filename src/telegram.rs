@@ -1,6 +1,7 @@
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use base64::Engine;
@@ -18,12 +19,12 @@ use grammers_session::types::{
 };
 use grammers_session::updates::UpdatesLike;
 use grammers_tl_types as tl;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::models::{
     AuthStage, ChatKind, ChatSummary, ContactEntry, GhostSettings, StoredMessage, is_image_path,
-    now_unix,
+    is_text_previewable_path, now_unix,
 };
 use crate::session::FileSession;
 use crate::storage::ArchiveStore;
@@ -103,6 +104,7 @@ pub enum BackendCommand {
     },
     MarkAllRead,
     UpdateGhostSettings(GhostSettings),
+    UpdateAutoDownload(bool),
     SignOut,
     Disconnect,
 }
@@ -180,8 +182,10 @@ fn onrustgram_connection_params() -> ConnectionParams {
 pub fn spawn_telegram_backend(
     runtime: &tokio::runtime::Runtime,
     store: ArchiveStore,
+    data_dir: PathBuf,
     session_path: PathBuf,
     initial_ghost: GhostSettings,
+    initial_auto_download: bool,
     repaint_ctx: egui::Context,
 ) -> (
     mpsc::UnboundedSender<BackendCommand>,
@@ -191,6 +195,12 @@ pub fn spawn_telegram_backend(
     let (evt_tx, evt_rx) = mpsc::unbounded_channel::<BackendEvent>();
     let (int_tx, mut int_rx) = mpsc::unbounded_channel::<InternalEvent>();
     let ghost_state = Arc::new(RwLock::new(initial_ghost));
+    let auto_download_flag = Arc::new(AtomicBool::new(initial_auto_download));
+    let media_sem = Arc::new(Semaphore::new(4));
+    let in_flight_media: Arc<Mutex<HashSet<(i64, i32)>>> = Arc::new(Mutex::new(HashSet::new()));
+    let in_flight_avatars: Arc<Mutex<HashSet<i64>>> = Arc::new(Mutex::new(HashSet::new()));
+    let media_cache_dir = data_dir.join("cache").join("media");
+    let avatar_cache_dir = data_dir.join("cache").join("avatars");
 
     let emit = {
         let evt_tx = evt_tx.clone();
@@ -221,6 +231,12 @@ pub fn spawn_telegram_backend(
                                         conn,
                                         &store,
                                         &ghost_state,
+                                        &auto_download_flag,
+                                        &media_cache_dir,
+                                        &avatar_cache_dir,
+                                        &media_sem,
+                                        &in_flight_media,
+                                        &in_flight_avatars,
                                         &evt_tx,
                                         &repaint_ctx,
                                     )
@@ -250,6 +266,10 @@ pub fn spawn_telegram_backend(
                         break;
                     };
                     match cmd {
+                        BackendCommand::UpdateAutoDownload(enabled) => {
+                            auto_download_flag.store(enabled, Ordering::Relaxed);
+                        }
+
                         BackendCommand::UpdateGhostSettings(new_ghost) => {
                             if let Ok(mut guard) = ghost_state.write() {
                                 *guard = new_ghost.clone();
@@ -322,6 +342,12 @@ pub fn spawn_telegram_backend(
                                         &mut conn,
                                         &store,
                                         &ghost_state,
+                                        &auto_download_flag,
+                                        &media_cache_dir,
+                                        &avatar_cache_dir,
+                                        &media_sem,
+                                        &in_flight_media,
+                                        &in_flight_avatars,
                                         &evt_tx,
                                         &repaint_ctx,
                                     )
@@ -416,6 +442,12 @@ pub fn spawn_telegram_backend(
                                         &mut conn,
                                         &store,
                                         &ghost_state,
+                                        &auto_download_flag,
+                                        &media_cache_dir,
+                                        &avatar_cache_dir,
+                                        &media_sem,
+                                        &in_flight_media,
+                                        &in_flight_avatars,
                                         &evt_tx,
                                         &repaint_ctx,
                                     )
@@ -499,6 +531,12 @@ pub fn spawn_telegram_backend(
                                         conn,
                                         &store,
                                         &ghost_state,
+                                        &auto_download_flag,
+                                        &media_cache_dir,
+                                        &avatar_cache_dir,
+                                        &media_sem,
+                                        &in_flight_media,
+                                        &in_flight_avatars,
                                         &evt_tx,
                                         &repaint_ctx,
                                     )
@@ -546,6 +584,12 @@ pub fn spawn_telegram_backend(
                                         conn,
                                         &store,
                                         &ghost_state,
+                                        &auto_download_flag,
+                                        &media_cache_dir,
+                                        &avatar_cache_dir,
+                                        &media_sem,
+                                        &in_flight_media,
+                                        &in_flight_avatars,
                                         &evt_tx,
                                         &repaint_ctx,
                                     )
@@ -571,6 +615,9 @@ pub fn spawn_telegram_backend(
                                 &conn.client,
                                 &conn.session,
                                 &store,
+                                &avatar_cache_dir,
+                                &media_sem,
+                                &in_flight_avatars,
                                 &evt_tx,
                                 &repaint_ctx,
                             )
@@ -595,10 +642,35 @@ pub fn spawn_telegram_backend(
                             if let Some(peer_ref) = peer_ref_from_summary(&chat) {
                                 let mut iter = conn.client.iter_messages(peer_ref).limit(60);
                                 let mut fetched = 0usize;
+                                let auto_dl = auto_download_flag.load(Ordering::Relaxed);
+                                let mut to_auto_download: Vec<Message> = Vec::new();
                                 while let Ok(Some(msg)) = iter.next().await {
-                                    let stored = message_to_stored(&msg, chat.peer_id);
+                                    let mut stored = message_to_stored(&msg, chat.peer_id);
+                                    if let Some(cached_path) =
+                                        existing_cached_media(&media_cache_dir, &msg, chat.peer_id)
+                                    {
+                                        stored.attachment_path =
+                                            Some(cached_path.to_string_lossy().into_owned());
+                                        stored.has_remote_media = false;
+                                    } else if auto_dl && should_auto_download_media(&msg) {
+                                        to_auto_download.push(msg.clone());
+                                    }
                                     let _ = store.upsert_message(stored, ghost.save_edit_history);
                                     fetched += 1;
+                                }
+
+                                // Background auto-download photos, stickers, and small text/code files!
+                                for dl_msg in to_auto_download {
+                                    spawn_auto_media_download(
+                                        dl_msg,
+                                        chat.peer_id,
+                                        media_cache_dir.clone(),
+                                        store.clone(),
+                                        Arc::clone(&media_sem),
+                                        Arc::clone(&in_flight_media),
+                                        evt_tx.clone(),
+                                        repaint_ctx.clone(),
+                                    );
                                 }
 
                                 if let Ok(Some(pinned)) = conn.client.get_pinned_message(peer_ref).await {
@@ -980,6 +1052,9 @@ pub fn spawn_telegram_backend(
                                         &conn.client,
                                         &conn.session,
                                         &store,
+                                        &avatar_cache_dir,
+                                        &media_sem,
+                                        &in_flight_avatars,
                                         &evt_tx,
                                         &repaint_ctx,
                                     )
@@ -1018,6 +1093,9 @@ pub fn spawn_telegram_backend(
                                         &conn.client,
                                         &conn.session,
                                         &store,
+                                        &avatar_cache_dir,
+                                        &media_sem,
+                                        &in_flight_avatars,
                                         &evt_tx,
                                         &repaint_ctx,
                                     )
@@ -1394,13 +1472,23 @@ fn format_api_error(prefix: &str, err: &InvocationError) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn finish_authorization(
     conn: &mut ActiveConnection,
     store: &ArchiveStore,
     ghost_state: &Arc<RwLock<GhostSettings>>,
+    auto_download_flag: &Arc<AtomicBool>,
+    media_cache_dir: &Path,
+    avatar_cache_dir: &Path,
+    media_sem: &Arc<Semaphore>,
+    in_flight_media: &Arc<Mutex<HashSet<(i64, i32)>>>,
+    in_flight_avatars: &Arc<Mutex<HashSet<i64>>>,
     evt_tx: &mpsc::UnboundedSender<BackendEvent>,
     repaint_ctx: &egui::Context,
 ) {
+    // Purge seeded offline sandbox chats so only real Telegram dialogs appear
+    let _ = store.purge_demo_sandbox();
+
     let dc_id = conn.session.home_dc_id().unwrap_or(2);
     let me_result = conn.client.get_me().await;
     let (user_name, username, phone, user_id) = match me_result {
@@ -1449,13 +1537,27 @@ async fn finish_authorization(
         let _ = enforce_offline(&conn.client).await;
     }
 
-    load_and_emit_dialogs(&conn.client, &conn.session, store, evt_tx, repaint_ctx).await;
+    load_and_emit_dialogs(
+        &conn.client,
+        &conn.session,
+        store,
+        avatar_cache_dir,
+        media_sem,
+        in_flight_avatars,
+        evt_tx,
+        repaint_ctx,
+    )
+    .await;
     load_and_emit_contacts(&conn.client, evt_tx, repaint_ctx).await;
 
     if let Some(updates_rx) = conn.updates_rx.take() {
         let client = conn.client.clone();
         let store = store.clone();
         let ghost_state = Arc::clone(ghost_state);
+        let auto_download_flag = Arc::clone(auto_download_flag);
+        let media_cache_dir = media_cache_dir.to_path_buf();
+        let media_sem = Arc::clone(media_sem);
+        let in_flight_media = Arc::clone(in_flight_media);
         let evt_tx = evt_tx.clone();
         let repaint_ctx = repaint_ctx.clone();
 
@@ -1483,6 +1585,10 @@ async fn finish_authorization(
                             update,
                             &store,
                             &ghost_state,
+                            &auto_download_flag,
+                            &media_cache_dir,
+                            &media_sem,
+                            &in_flight_media,
                             &evt_tx,
                             &repaint_ctx,
                         )
@@ -1501,16 +1607,21 @@ async fn finish_authorization(
     }
 
     let _ = evt_tx.send(BackendEvent::Status(format!(
-        "Signed in as {user_name}. Ghost Mode & Anti-Delete active."
+        "Signed in as {user_name}. Ghost Mode, Anti-Delete & auto media previews active."
     )));
     repaint_ctx.request_repaint();
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_live_update(
     client: &Client,
     update: Update,
     store: &ArchiveStore,
     ghost_state: &Arc<RwLock<GhostSettings>>,
+    auto_download_flag: &Arc<AtomicBool>,
+    media_cache_dir: &Path,
+    media_sem: &Arc<Semaphore>,
+    in_flight_media: &Arc<Mutex<HashSet<(i64, i32)>>>,
     evt_tx: &mpsc::UnboundedSender<BackendEvent>,
     repaint_ctx: &egui::Context,
 ) {
@@ -1525,7 +1636,23 @@ async fn handle_live_update(
             if chat_id == 0 {
                 return;
             }
-            let stored = message_to_stored(&msg, chat_id);
+            let mut stored = message_to_stored(&msg, chat_id);
+            if let Some(cached) = existing_cached_media(media_cache_dir, &msg, chat_id) {
+                stored.attachment_path = Some(cached.to_string_lossy().into_owned());
+                stored.has_remote_media = false;
+            } else if auto_download_flag.load(Ordering::Relaxed) && should_auto_download_media(&msg) {
+                // Anti-Recall Media Vault + instant inline previews: cache photo/text files right on arrival!
+                spawn_auto_media_download(
+                    (*msg).clone(),
+                    chat_id,
+                    media_cache_dir.to_path_buf(),
+                    store.clone(),
+                    Arc::clone(media_sem),
+                    Arc::clone(in_flight_media),
+                    evt_tx.clone(),
+                    repaint_ctx.clone(),
+                );
+            }
             let _ = store.upsert_message(stored, ghost.save_edit_history);
 
             if let Ok(messages) = store.get_messages(chat_id) {
@@ -1595,19 +1722,41 @@ async fn handle_live_update(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn load_and_emit_dialogs(
     client: &Client,
     session: &Arc<FileSession>,
     store: &ArchiveStore,
+    avatar_cache_dir: &Path,
+    media_sem: &Arc<Semaphore>,
+    in_flight_avatars: &Arc<Mutex<HashSet<i64>>>,
     evt_tx: &mpsc::UnboundedSender<BackendEvent>,
     repaint_ctx: &egui::Context,
 ) {
     let mut iter = client.iter_dialogs().limit(80);
+    let mut avatars_queued = 0usize;
     while let Ok(Some(dialog)) = iter.next().await {
         if matches!(dialog.raw, tl::enums::Dialog::Folder(_)) {
             continue;
         }
-        if let Some(summary) = dialog_to_summary(&dialog) {
+        if let Some(mut summary) = dialog_to_summary(&dialog) {
+            let av_file = avatar_cache_dir.join(format!("{}.jpg", summary.peer_id));
+            if av_file.is_file() {
+                summary.avatar_path = Some(av_file.to_string_lossy().into_owned());
+            } else if avatars_queued < 40 && summary.kind != ChatKind::SavedMessages {
+                avatars_queued += 1;
+                spawn_avatar_download(
+                    client.clone(),
+                    dialog.peer().clone(),
+                    summary.peer_id,
+                    avatar_cache_dir.to_path_buf(),
+                    store.clone(),
+                    Arc::clone(media_sem),
+                    Arc::clone(in_flight_avatars),
+                    evt_tx.clone(),
+                    repaint_ctx.clone(),
+                );
+            }
             let _ = store.upsert_chat(summary.clone());
             if let Some(last) = dialog.last_message.as_ref() {
                 let stored = message_to_stored(last, summary.peer_id);
@@ -1616,7 +1765,7 @@ async fn load_and_emit_dialogs(
         }
     }
 
-    load_archived_folder_dialogs(client, session, store).await;
+    load_archived_folder_dialogs(client, session, store, avatar_cache_dir).await;
 
     if let Ok(chats) = store.list_chats() {
         let _ = evt_tx.send(BackendEvent::DialogsUpdated(chats));
@@ -1624,10 +1773,134 @@ async fn load_and_emit_dialogs(
     emit_stats(store, evt_tx, repaint_ctx);
 }
 
+fn should_auto_download_media(msg: &Message) -> bool {
+    let Some(media) = msg.media() else {
+        return false;
+    };
+    match media {
+        Media::Photo(_) => true,
+        Media::Sticker(s) => s.document.size().unwrap_or(0) <= 512 * 1024,
+        Media::Document(doc) => {
+            let size = doc.size().unwrap_or(0);
+            let name = doc.name().unwrap_or("");
+            let is_img = doc.mime_type().is_some_and(|m| m.starts_with("image/"))
+                || is_image_path(Path::new(name));
+            let is_txt = doc.mime_type().is_some_and(|m| {
+                m.starts_with("text/") || m == "application/json" || m == "application/toml"
+            }) || is_text_previewable_path(Path::new(name));
+            (is_img && size <= 8 * 1024 * 1024) || (is_txt && size <= 256 * 1024)
+        }
+        _ => false,
+    }
+}
+
+fn existing_cached_media(cache_dir: &Path, msg: &Message, chat_id: i64) -> Option<PathBuf> {
+    let (fname, _) = media_filename_hint(msg, chat_id, msg.id());
+    let candidate = cache_dir.join(format!("{chat_id}_{}_{fname}", msg.id()));
+    if candidate.is_file() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_auto_media_download(
+    msg: Message,
+    chat_id: i64,
+    cache_dir: PathBuf,
+    store: ArchiveStore,
+    sem: Arc<Semaphore>,
+    in_flight: Arc<Mutex<HashSet<(i64, i32)>>>,
+    evt_tx: mpsc::UnboundedSender<BackendEvent>,
+    repaint_ctx: egui::Context,
+) {
+    let key = (chat_id, msg.id());
+    {
+        let Ok(mut set) = in_flight.lock() else {
+            return;
+        };
+        if !set.insert(key) {
+            return;
+        }
+    }
+
+    tokio::spawn(async move {
+        let _permit = sem.acquire_owned().await.ok();
+        let _ = std::fs::create_dir_all(&cache_dir);
+        let (fname, is_img) = media_filename_hint(&msg, chat_id, msg.id());
+        let dest_path = cache_dir.join(format!("{chat_id}_{}_{fname}", msg.id()));
+        let ok = if dest_path.is_file() {
+            true
+        } else {
+            matches!(msg.download_media(&dest_path).await, Ok(true))
+        };
+        if ok {
+            let size = std::fs::metadata(&dest_path).ok().map(|m| m.len());
+            let _ = store.update_message_attachment(
+                chat_id,
+                msg.id(),
+                dest_path.to_string_lossy().into_owned(),
+                fname,
+                size,
+                is_img,
+            );
+            if let Ok(messages) = store.get_messages(chat_id) {
+                let _ = evt_tx.send(BackendEvent::MessagesUpdated { chat_id, messages });
+                repaint_ctx.request_repaint();
+            }
+        }
+        if let Ok(mut set) = in_flight.lock() {
+            set.remove(&key);
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_avatar_download(
+    client: Client,
+    peer: Peer,
+    peer_id: i64,
+    avatar_dir: PathBuf,
+    store: ArchiveStore,
+    sem: Arc<Semaphore>,
+    in_flight: Arc<Mutex<HashSet<i64>>>,
+    evt_tx: mpsc::UnboundedSender<BackendEvent>,
+    repaint_ctx: egui::Context,
+) {
+    {
+        let Ok(mut set) = in_flight.lock() else {
+            return;
+        };
+        if !set.insert(peer_id) {
+            return;
+        }
+    }
+
+    tokio::spawn(async move {
+        let _permit = sem.acquire_owned().await.ok();
+        if let Ok(Some(chat_photo)) = peer.photo(false).await {
+            let _ = std::fs::create_dir_all(&avatar_dir);
+            let dest = avatar_dir.join(format!("{peer_id}.jpg"));
+            if client.download_media(&chat_photo, &dest).await.is_ok() && dest.is_file() {
+                let _ = store.set_chat_avatar(peer_id, dest.to_string_lossy().into_owned());
+                if let Ok(chats) = store.list_chats() {
+                    let _ = evt_tx.send(BackendEvent::DialogsUpdated(chats));
+                    repaint_ctx.request_repaint();
+                }
+            }
+        }
+        if let Ok(mut set) = in_flight.lock() {
+            set.remove(&peer_id);
+        }
+    });
+}
+
 async fn load_archived_folder_dialogs(
     client: &Client,
     session: &Arc<FileSession>,
     store: &ArchiveStore,
+    avatar_cache_dir: &Path,
 ) {
     let req = tl::functions::messages::GetDialogs {
         exclude_pinned: false,
@@ -1815,6 +2088,13 @@ async fn load_archived_folder_dialogs(
             (String::new(), 0, None, false)
         };
 
+        let av_file = avatar_cache_dir.join(format!("{peer_id}.jpg"));
+        let avatar_path = if av_file.is_file() {
+            Some(av_file.to_string_lossy().into_owned())
+        } else {
+            None
+        };
+
         let summary = ChatSummary {
             peer_id,
             access_hash,
@@ -1822,6 +2102,7 @@ async fn load_archived_folder_dialogs(
             folder_id: 1,
             title,
             username,
+            avatar_path,
             member_count,
             pinned_message: None,
             unread_count: d.unread_count,
@@ -2001,6 +2282,7 @@ fn dialog_to_summary(dialog: &Dialog) -> Option<ChatSummary> {
         folder_id,
         title,
         username,
+        avatar_path: None,
         member_count,
         pinned_message: None,
         unread_count,
