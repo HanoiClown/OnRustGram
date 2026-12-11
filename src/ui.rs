@@ -5,17 +5,25 @@ use egui::{
     Align, Align2, Area, Color32, CornerRadius, FontId, Frame, Id, Key, Layout, Margin, Order,
     Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2, pos2,
 };
+use regex::Regex;
 use tokio::sync::mpsc;
 
-use crate::demo::{demo_calls, demo_contacts, seed_demo_sandbox};
+use crate::crypto::{
+    decrypt_file_in_place, derive_key, encrypt_file_in_place, generate_salt,
+    hash_passcode_verifier, verify_passcode,
+};
+use crate::demo::{
+    demo_calls, demo_chat_info, demo_contacts, demo_forum_topics, seed_demo_sandbox,
+};
 use crate::i18n::strings;
 use crate::icons::{
     Icon, icon_button, paint_call_arrow, paint_icon, paint_qr_code, telegram_switch,
 };
 use crate::models::{
-    AppConfig, AuthStage, CallLogEntry, ChatFolderTab, ChatKind, ChatSummary, ContactEntry,
-    StoredMessage, dc_location_label, format_file_size, format_time_full, format_time_hms,
-    format_time_short, initials_for, is_image_path, is_text_previewable_path, now_unix,
+    AccountSlot, AppConfig, AuthStage, CallLogEntry, ChatFolderTab, ChatInfoData, ChatKind,
+    ChatSummary, ContactEntry, CustomFolder, ForumTopicEntry, StoredMessage, TransferProgress,
+    dc_location_label, format_file_size, format_time_full, format_time_hms, format_time_short,
+    initials_for, is_image_path, is_text_previewable_path, now_unix,
 };
 use crate::richtext::{
     build_diff_layout_job, build_rich_layout_job, extract_code_blocks, extract_urls,
@@ -26,16 +34,29 @@ use crate::storage::ArchiveStore;
 use crate::telegram::{
     BackendCommand, BackendEvent, spawn_telegram_backend, toggle_local_reaction,
 };
+use crate::tray::{TrayAction, TrayController, send_desktop_notification};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsPage {
     Main,
     OnRustGram,
     ForensicFeed,
+    AdFilters,
+    Proxy,
+    Passcode,
     Notifications,
     ChatSettings,
     ChatFolders,
     About,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChatInfoTab {
+    Photos,
+    Files,
+    Links,
+    Deleted,
+    Members,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,11 +161,13 @@ impl TgPalette {
 
 pub struct OnRustGramApp {
     _runtime: tokio::runtime::Runtime,
+    root_store: ArchiveStore,
     store: ArchiveStore,
     data_dir: PathBuf,
     config: AppConfig,
     cmd_tx: mpsc::UnboundedSender<BackendCommand>,
     evt_rx: mpsc::UnboundedReceiver<BackendEvent>,
+    tray: Option<TrayController>,
 
     auth_stage: AuthStage,
 
@@ -219,6 +242,26 @@ pub struct OnRustGramApp {
     forensic_filter: u8,
     forensic_search: String,
 
+    // Phase C: Chat Info panel, Custom Folders, Forum Topics, Transfers, Passcode, Ad Filter, Proxy
+    app_locked: bool,
+    unlock_input: String,
+    unlock_error: Option<String>,
+    passcode_new_input: String,
+    passcode_confirm_input: String,
+    active_crypto_key: Option<[u8; 32]>,
+    chat_info_open: bool,
+    chat_info_tab: ChatInfoTab,
+    chat_info_cache: HashMap<i64, ChatInfoData>,
+    custom_folders: Vec<CustomFolder>,
+    forum_topics: HashMap<i64, Vec<ForumTopicEntry>>,
+    selected_topic_id: Option<i32>,
+    active_transfers: HashMap<(i64, i32), TransferProgress>,
+    compiled_ad_regexes: Vec<Regex>,
+    new_ad_pattern: String,
+    revealed_filtered_msgs: HashSet<(i64, i32)>,
+    proxy_port_str: String,
+    show_proxy_in_auth: bool,
+
     // Sandbox simulator counter
     demo_next_msg_id: i32,
 
@@ -233,12 +276,26 @@ impl OnRustGramApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         runtime: tokio::runtime::Runtime,
-        store: ArchiveStore,
+        root_store: ArchiveStore,
         data_dir: PathBuf,
     ) -> Self {
-        let config = store.load_config().unwrap_or_default();
-        let session_path = data_dir.join("telegram_session.json");
-        let has_saved_session = FileSession::load_or_create(&session_path).has_saved_auth();
+        let mut config = root_store.load_config().unwrap_or_default();
+        if config.accounts.is_empty() {
+            config.accounts.push(AccountSlot::default());
+        }
+        let active_slot = config.active_account();
+        let store = if active_slot.db_file == "onrustgram_archive.redb" {
+            root_store.clone()
+        } else {
+            ArchiveStore::open(data_dir.join(&active_slot.db_file))
+                .unwrap_or_else(|_| root_store.clone())
+        };
+        let session_path = data_dir.join(&active_slot.session_file);
+        let app_locked = config.has_passcode();
+        let has_saved_session =
+            !app_locked && FileSession::load_or_create(&session_path).has_saved_auth();
+        let proxy_port_str = config.proxy.port.to_string();
+        let initial_proxy = config.proxy.to_socks5_url();
 
         let (cmd_tx, evt_rx) = spawn_telegram_backend(
             &runtime,
@@ -247,6 +304,7 @@ impl OnRustGramApp {
             session_path,
             config.ghost.clone(),
             config.auto_download_photos,
+            initial_proxy,
             cc.egui_ctx.clone(),
         );
 
@@ -261,7 +319,7 @@ impl OnRustGramApp {
                 phone: config.phone.clone(),
             });
             auth_stage = AuthStage::Connecting("Restoring saved MTProto session...".into());
-        } else if chats.is_empty() || !chats.iter().any(ChatSummary::is_archived) {
+        } else if !app_locked && (chats.is_empty() || !chats.iter().any(ChatSummary::is_archived)) {
             // Seed sandbox data (also upgrades older local demo DBs to include the real Archive folder)
             if let Ok(seeded) = seed_demo_sandbox(&store) {
                 chats = seeded;
@@ -279,15 +337,23 @@ impl OnRustGramApp {
         let mut expanded_edit_history = HashSet::new();
         expanded_edit_history.insert((900_001, 104));
 
+        let compiled_ad_regexes: Vec<Regex> = config
+            .ad_filter_patterns
+            .iter()
+            .filter_map(|p| Regex::new(p).ok())
+            .collect();
+
         apply_theme(&cc.egui_ctx, config.night_mode);
 
         Self {
             _runtime: runtime,
+            root_store,
             store,
             data_dir,
             config,
             cmd_tx,
             evt_rx,
+            tray: TrayController::try_new(),
             auth_stage,
             drawer_open: false,
             drawer_accounts_expanded: true,
@@ -349,6 +415,24 @@ impl OnRustGramApp {
             typing_indicators: HashMap::new(),
             forensic_filter: 0,
             forensic_search: String::new(),
+            app_locked,
+            unlock_input: String::new(),
+            unlock_error: None,
+            passcode_new_input: String::new(),
+            passcode_confirm_input: String::new(),
+            active_crypto_key: None,
+            chat_info_open: false,
+            chat_info_tab: ChatInfoTab::Photos,
+            chat_info_cache: HashMap::new(),
+            custom_folders: Vec::new(),
+            forum_topics: HashMap::new(),
+            selected_topic_id: None,
+            active_transfers: HashMap::new(),
+            compiled_ad_regexes,
+            new_ad_pattern: String::new(),
+            revealed_filtered_msgs: HashSet::new(),
+            proxy_port_str,
+            show_proxy_in_auth: false,
             demo_next_msg_id: 700,
             toast: None,
             stats_total,
@@ -362,7 +446,7 @@ impl OnRustGramApp {
     }
 
     fn current_account_display(&self) -> (String, String, String, i64, i32) {
-        match &self.auth_stage {
+        let (name, user, phone, uid, dc) = match &self.auth_stage {
             AuthStage::Authorized {
                 user_name,
                 username,
@@ -390,6 +474,17 @@ impl OnRustGramApp {
                 514_883_319,
                 2,
             ),
+        };
+        if self.config.streamer_mode {
+            (
+                name,
+                "@•••••••• (Streamer)".into(),
+                "+•• ••• ••• •• ••".into(),
+                uid,
+                dc,
+            )
+        } else {
+            (name, user, phone, uid, dc)
         }
     }
 
@@ -397,10 +492,27 @@ impl OnRustGramApp {
         while let Ok(evt) = self.evt_rx.try_recv() {
             match evt {
                 BackendEvent::AuthChanged(stage) => {
-                    if matches!(stage, AuthStage::Authorized { .. }) {
+                    if let AuthStage::Authorized {
+                        ref user_name,
+                        ref username,
+                        user_id,
+                        ..
+                    } = stage
+                    {
                         self.active_modal = ActiveModal::None;
                         self.toast = None;
                         self.auth_error = None;
+                        if let Some(slot) = self
+                            .config
+                            .accounts
+                            .iter_mut()
+                            .find(|a| a.id == self.config.active_account_id)
+                        {
+                            slot.label = user_name.clone();
+                            slot.username = username.clone();
+                            slot.user_id = user_id;
+                            let _ = self.root_store.save_config(&self.config);
+                        }
                     } else if matches!(
                         stage,
                         AuthStage::QrReady { .. }
@@ -460,6 +572,43 @@ impl OnRustGramApp {
                     self.typing_indicators
                         .insert(chat_id, (sender_name, action, expires));
                 }
+                BackendEvent::ChatInfoLoaded(info) => {
+                    self.chat_info_cache.insert(info.peer_id, info);
+                }
+                BackendEvent::DialogFiltersUpdated(folders) => {
+                    self.custom_folders = folders;
+                }
+                BackendEvent::ForumTopicsLoaded { chat_id, topics } => {
+                    self.forum_topics.insert(chat_id, topics);
+                }
+                BackendEvent::TransferProgress(tp) => {
+                    self.active_transfers.insert((tp.chat_id, tp.msg_id), tp);
+                }
+                BackendEvent::TransferFinished { chat_id, msg_id } => {
+                    self.active_transfers.remove(&(chat_id, msg_id));
+                }
+                BackendEvent::IncomingNotification {
+                    chat_id,
+                    title,
+                    sender,
+                    preview,
+                } => {
+                    if self.config.notifications_enabled && !self.config.streamer_mode && !self.app_locked {
+                        let is_arch = self
+                            .chats
+                            .iter()
+                            .find(|c| c.peer_id == chat_id)
+                            .is_some_and(ChatSummary::is_archived);
+                        if !(self.config.mute_archived && is_arch) {
+                            let body = if sender == title || sender.is_empty() {
+                                preview
+                            } else {
+                                format!("{sender}: {preview}")
+                            };
+                            send_desktop_notification(title, body);
+                        }
+                    }
+                }
                 BackendEvent::ArchiveStats {
                     total,
                     deleted,
@@ -481,13 +630,191 @@ impl OnRustGramApp {
             (self.config.scale_percent as f32 / 100.0).clamp(0.75, 1.5)
         };
         ctx.set_zoom_factor(zoom);
-        let _ = self.store.save_config(&self.config);
+        let _ = self.root_store.save_config(&self.config);
         let _ = self
             .cmd_tx
             .send(BackendCommand::UpdateGhostSettings(self.config.ghost.clone()));
         let _ = self
             .cmd_tx
             .send(BackendCommand::UpdateAutoDownload(self.config.auto_download_photos));
+        let _ = self
+            .cmd_tx
+            .send(BackendCommand::UpdateProxy(self.config.proxy.to_socks5_url()));
+        self.compile_ad_filters();
+    }
+
+    fn compile_ad_filters(&mut self) {
+        self.compiled_ad_regexes = self
+            .config
+            .ad_filter_patterns
+            .iter()
+            .filter_map(|p| Regex::new(p).ok())
+            .collect();
+    }
+
+    fn matches_ad_filter(&self, text: &str) -> bool {
+        if !self.config.ad_filter_enabled || text.is_empty() {
+            return false;
+        }
+        self.compiled_ad_regexes.iter().any(|re| re.is_match(text))
+    }
+
+    fn switch_to_account(&mut self, slot_id: &str) {
+        if self.config.active_account_id == slot_id {
+            return;
+        }
+        let Some(slot) = self.config.accounts.iter().find(|a| a.id == slot_id).cloned() else {
+            return;
+        };
+        self.config.active_account_id = slot.id.clone();
+        let _ = self.root_store.save_config(&self.config);
+
+        let new_store = if slot.db_file == "onrustgram_archive.redb" {
+            self.root_store.clone()
+        } else {
+            ArchiveStore::open(self.data_dir.join(&slot.db_file))
+                .unwrap_or_else(|_| self.root_store.clone())
+        };
+        let session_path = self.data_dir.join(&slot.session_file);
+        if let Some(key) = self.active_crypto_key.as_ref() {
+            let _ = decrypt_file_in_place(&session_path, key);
+        }
+
+        self.store = new_store.clone();
+        self.selected_chat_id = None;
+        self.selected_topic_id = None;
+        self.chat_info_open = false;
+        self.messages_by_chat.clear();
+        self.custom_folders.clear();
+        self.forum_topics.clear();
+        self.chats = self.store.list_chats().unwrap_or_default();
+        for c in &self.chats {
+            if let Ok(msgs) = self.store.get_messages(c.peer_id) {
+                self.messages_by_chat.insert(c.peer_id, msgs);
+            }
+        }
+        let (t, d, e) = self.store.stats().unwrap_or((0, 0, 0));
+        self.stats_total = t;
+        self.stats_deleted = d;
+        self.stats_edited = e;
+
+        let (api_id, _, _) = self.config.resolved_api_credentials();
+        let _ = self.cmd_tx.send(BackendCommand::SwitchAccount {
+            session_path,
+            store: new_store,
+            api_id,
+        });
+    }
+
+    fn add_new_account_slot(&mut self) {
+        let idx = self.config.accounts.len() + 1;
+        let id = format!("account_{}_{}", idx, now_unix() % 10_000);
+        let slot = AccountSlot {
+            id: id.clone(),
+            label: format!("Account #{idx}"),
+            username: None,
+            user_id: 0,
+            session_file: format!("sessions/{id}.json"),
+            db_file: format!("archives/{id}.redb"),
+        };
+        self.config.accounts.push(slot);
+        let _ = self.root_store.save_config(&self.config);
+        self.switch_to_account(&id);
+        self.open_auth_modal();
+    }
+
+    fn lock_app_now(&mut self) {
+        if !self.config.has_passcode() {
+            self.active_modal = ActiveModal::Settings(SettingsPage::Passcode);
+            self.toast = Some(("Set a local passcode first to lock OnRustGram.".into(), false));
+            return;
+        }
+        if let Some(key) = self.active_crypto_key.as_ref() {
+            for acc in &self.config.accounts {
+                let p = self.data_dir.join(&acc.session_file);
+                let _ = encrypt_file_in_place(&p, key);
+            }
+        }
+        self.app_locked = true;
+        self.unlock_input.clear();
+        self.unlock_error = None;
+        self.drawer_open = false;
+        self.active_modal = ActiveModal::None;
+    }
+
+    fn attempt_unlock(&mut self) {
+        let (Some(salt), Some(hash)) = (
+            self.config.passcode_salt.as_deref(),
+            self.config.passcode_hash.as_deref(),
+        ) else {
+            self.app_locked = false;
+            return;
+        };
+        let entered = self.unlock_input.trim().to_string();
+        if verify_passcode(&entered, salt, hash) {
+            let key = derive_key(&entered, salt);
+            for acc in &self.config.accounts {
+                let p = self.data_dir.join(&acc.session_file);
+                let _ = decrypt_file_in_place(&p, &key);
+            }
+            self.active_crypto_key = Some(key);
+            self.app_locked = false;
+            self.unlock_input.clear();
+            self.unlock_error = None;
+
+            // Restore active session if encrypted at startup
+            let active_slot = self.config.active_account();
+            let sess_path = self.data_dir.join(&active_slot.session_file);
+            if matches!(self.auth_stage, AuthStage::DemoMode | AuthStage::Disconnected) {
+                if FileSession::load_or_create(&sess_path).has_saved_auth() {
+                    let (api_id, api_hash, _) = self.config.resolved_api_credentials();
+                    let _ = self.cmd_tx.send(BackendCommand::Connect {
+                        api_id,
+                        api_hash,
+                        phone: self.config.phone.clone(),
+                    });
+                    self.auth_stage =
+                        AuthStage::Connecting("Unlocked! Restoring Telegram session...".into());
+                } else if self.chats.is_empty() {
+                    if let Ok(seeded) = seed_demo_sandbox(&self.store) {
+                        self.chats = seeded;
+                        self.refresh_local_state();
+                    }
+                }
+            }
+        } else {
+            self.unlock_error = Some("Incorrect passcode. Try again.".into());
+            self.unlock_input.clear();
+        }
+    }
+
+    fn set_new_passcode(&mut self, pass: &str) {
+        let salt = generate_salt();
+        let hash = hash_passcode_verifier(pass, &salt);
+        let key = derive_key(pass, &salt);
+        self.config.passcode_salt = Some(salt);
+        self.config.passcode_hash = Some(hash);
+        self.active_crypto_key = Some(key);
+        let _ = self.root_store.save_config(&self.config);
+        self.toast = Some((
+            "Local passcode enabled with ChaCha20-Poly1305 session encryption!".into(),
+            false,
+        ));
+    }
+
+    fn clear_passcode(&mut self) {
+        if let Some(key) = self.active_crypto_key.as_ref() {
+            for acc in &self.config.accounts {
+                let p = self.data_dir.join(&acc.session_file);
+                let _ = decrypt_file_in_place(&p, key);
+            }
+        }
+        self.config.passcode_salt = None;
+        self.config.passcode_hash = None;
+        self.active_crypto_key = None;
+        self.app_locked = false;
+        let _ = self.root_store.save_config(&self.config);
+        self.toast = Some(("Local passcode removed.".into(), false));
     }
 
     fn select_chat(&mut self, chat: ChatSummary) {
@@ -508,6 +835,7 @@ impl OnRustGramApp {
 
         let chat_id = chat.peer_id;
         self.selected_chat_id = Some(chat_id);
+        self.selected_topic_id = None;
         self.reply_to_msg = None;
         self.editing_msg = None;
         self.selected_msg_ids.clear();
@@ -518,10 +846,33 @@ impl OnRustGramApp {
         }
 
         if matches!(self.auth_stage, AuthStage::Authorized { .. }) {
-            let _ = self.cmd_tx.send(BackendCommand::LoadMessages { chat });
-        } else if !self.config.ghost.suppress_read_receipts_for(chat_id) {
-            let _ = self.store.clear_unread(chat_id);
-            self.refresh_local_state();
+            let _ = self
+                .cmd_tx
+                .send(BackendCommand::LoadMessages { chat: chat.clone() });
+            if chat.is_forum {
+                let _ = self
+                    .cmd_tx
+                    .send(BackendCommand::LoadForumTopics { chat: chat.clone() });
+            }
+            if self.chat_info_open {
+                let _ = self
+                    .cmd_tx
+                    .send(BackendCommand::LoadChatInfo { chat });
+            }
+        } else {
+            if chat.is_forum && !self.forum_topics.contains_key(&chat_id) {
+                let topics = demo_forum_topics(chat_id);
+                if !topics.is_empty() {
+                    self.forum_topics.insert(chat_id, topics);
+                }
+            }
+            if !self.chat_info_cache.contains_key(&chat_id) {
+                self.chat_info_cache.insert(chat_id, demo_chat_info(&chat));
+            }
+            if !self.config.ghost.suppress_read_receipts_for(chat_id) {
+                let _ = self.store.clear_unread(chat_id);
+                self.refresh_local_state();
+            }
         }
     }
 
@@ -1417,7 +1768,7 @@ impl OnRustGramApp {
                         });
 
                     // Optional Chat Folder Tabs bar (toggled in Settings -> Chat Folders)
-                    if self.config.show_folder_tabs {
+                    if self.config.show_folder_tabs || !self.custom_folders.is_empty() {
                         Frame::new()
                             .fill(pal.sidebar_bg)
                             .inner_margin(Margin {
@@ -1454,6 +1805,26 @@ impl OnRustGramApp {
                                             self.active_folder_tab = tab;
                                         }
                                     }
+                                    for cf in &self.custom_folders {
+                                        let tab = ChatFolderTab::Custom(cf.id);
+                                        let active = self.active_folder_tab == tab;
+                                        let btn = egui::Button::new(
+                                            RichText::new(&cf.title).size(11.5).color(if active {
+                                                Color32::WHITE
+                                            } else {
+                                                pal.accent
+                                            }),
+                                        )
+                                        .fill(if active {
+                                            pal.switch_on
+                                        } else {
+                                            pal.search_fill
+                                        })
+                                        .corner_radius(CornerRadius::same(10));
+                                        if ui.add(btn).clicked() {
+                                            self.active_folder_tab = tab;
+                                        }
+                                    }
                                 });
                             });
                     }
@@ -1468,7 +1839,9 @@ impl OnRustGramApp {
                     &main_chats
                 };
 
-                let folder_tab = if self.viewing_archive || !self.config.show_folder_tabs {
+                let folder_tab = if self.viewing_archive
+                    || (!self.config.show_folder_tabs && self.custom_folders.is_empty())
+                {
                     ChatFolderTab::All
                 } else {
                     self.active_folder_tab
@@ -1485,6 +1858,11 @@ impl OnRustGramApp {
                             }
                             ChatFolderTab::Groups => c.kind == ChatKind::Group,
                             ChatFolderTab::Channels => c.kind == ChatKind::Channel,
+                            ChatFolderTab::Custom(fid) => self
+                                .custom_folders
+                                .iter()
+                                .find(|f| f.id == fid)
+                                .is_none_or(|f| f.matches_chat(c)),
                         };
                         tab_ok
                             && (query.is_empty()
@@ -1709,7 +2087,7 @@ impl OnRustGramApp {
                 Icon::Bookmark,
                 Color32::WHITE,
             );
-        } else if let Some(tex) = avatar_tex {
+        } else if let Some(tex) = avatar_tex.filter(|_| !self.config.streamer_mode) {
             let av_rect = Rect::from_center_size(av_center, Vec2::splat(44.0));
             painter.image(
                 tex.id(),
@@ -1722,7 +2100,11 @@ impl OnRustGramApp {
             painter.text(
                 av_center,
                 Align2::CENTER_CENTER,
-                initials_for(&chat.title),
+                if self.config.streamer_mode {
+                    "••".to_string()
+                } else {
+                    initials_for(&chat.title)
+                },
                 FontId::proportional(14.5),
                 Color32::WHITE,
             );
@@ -1822,10 +2204,15 @@ impl OnRustGramApp {
 
         let preview_avail = (rect.right() - 56.0 - preview_x).max(40.0);
         let preview_max = (preview_avail / 6.8).clamp(8.0, 42.0) as usize;
+        let masked_preview = if self.config.streamer_mode && !selected {
+            "•••••••••••• (Streamer Mode)".to_string()
+        } else {
+            truncate_str(active_preview_text, preview_max)
+        };
         painter.text(
             pos2(preview_x, rect.top() + 35.0),
             Align2::LEFT_TOP,
-            truncate_str(active_preview_text, preview_max),
+            masked_preview,
             FontId::proportional(12.5),
             sub_color,
         );
@@ -2028,6 +2415,36 @@ impl OnRustGramApp {
                             });
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                // Collapsible Right-Side Chat Info & Shared Media Panel toggle
+                                if icon_button(
+                                    ui,
+                                    Icon::User,
+                                    28.0,
+                                    if self.chat_info_open {
+                                        pal.accent
+                                    } else {
+                                        pal.icon_muted
+                                    },
+                                    pal.text_primary,
+                                )
+                                .on_hover_text(tr.chat_info)
+                                .clicked()
+                                {
+                                    self.chat_info_open = !self.chat_info_open;
+                                    if self.chat_info_open {
+                                        if matches!(self.auth_stage, AuthStage::Authorized { .. }) {
+                                            let _ = self.cmd_tx.send(BackendCommand::LoadChatInfo {
+                                                chat: active_chat.clone(),
+                                            });
+                                        } else {
+                                            self.chat_info_cache.insert(
+                                                active_chat.peer_id,
+                                                demo_chat_info(&active_chat),
+                                            );
+                                        }
+                                    }
+                                }
+
                                 if icon_button(
                                     ui,
                                     Icon::DotsVertical,
@@ -2363,6 +2780,493 @@ impl OnRustGramApp {
                     }
                 }
 
+                // Forum Topics chip strip for Telegram Forum Supergroups
+                if let Some(topics) = self.forum_topics.get(&active_chat.peer_id).cloned() {
+                    if !topics.is_empty() {
+                        egui::Panel::top("tg_forum_topics_bar")
+                            .show_separator_line(false)
+                            .frame(
+                                Frame::new()
+                                    .fill(pal.sidebar_bg)
+                                    .inner_margin(Margin::symmetric(14, 6))
+                                    .stroke(Stroke::new(1.0, pal.hairline)),
+                            )
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                    let all_active = self.selected_topic_id.is_none();
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("All Topics").size(11.5).color(
+                                                    if all_active {
+                                                        Color32::WHITE
+                                                    } else {
+                                                        pal.text_secondary
+                                                    },
+                                                ),
+                                            )
+                                            .fill(if all_active {
+                                                pal.switch_on
+                                            } else {
+                                                pal.search_fill
+                                            })
+                                            .corner_radius(CornerRadius::same(10)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.selected_topic_id = None;
+                                    }
+                                    for t in topics {
+                                        let active = self.selected_topic_id == Some(t.id);
+                                        let lbl = if t.unread_count > 0 {
+                                            format!("{} ({})", t.title, t.unread_count)
+                                        } else {
+                                            t.title.clone()
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(lbl).size(11.5).color(
+                                                        if active {
+                                                            Color32::WHITE
+                                                        } else {
+                                                            pal.text_primary
+                                                        },
+                                                    ),
+                                                )
+                                                .fill(if active {
+                                                    pal.switch_on
+                                                } else {
+                                                    pal.search_fill
+                                                })
+                                                .corner_radius(CornerRadius::same(10)),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.selected_topic_id = Some(t.id);
+                                        }
+                                    }
+                                });
+                            });
+                    }
+                }
+
+                // Right-Side Collapsible Chat Info & Shared Media Panel
+                let mut info_jump_msg_id: Option<i32> = None;
+                let mut info_open_lightbox: Option<(String, String)> = None;
+                let mut info_open_file: Option<String> = None;
+                let mut info_open_url: Option<String> = None;
+                if self.chat_info_open {
+                    let chat_msgs_snap = self
+                        .messages_by_chat
+                        .get(&active_chat.peer_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let info_data = self
+                        .chat_info_cache
+                        .get(&active_chat.peer_id)
+                        .cloned()
+                        .unwrap_or_else(|| demo_chat_info(&active_chat));
+                    let ctx_c = ui.ctx().clone();
+                    let av_tex = active_chat
+                        .avatar_path
+                        .as_deref()
+                        .and_then(|p| self.get_or_load_avatar_texture(&ctx_c, p));
+
+                    egui::Panel::right("tg_chat_info_panel")
+                        .resizable(false)
+                        .exact_size(292.0)
+                        .show_separator_line(false)
+                        .frame(
+                            Frame::new()
+                                .fill(pal.sidebar_bg)
+                                .inner_margin(Margin::ZERO)
+                                .stroke(Stroke::new(1.0, pal.hairline)),
+                        )
+                        .show(ui, |ui| {
+                            Frame::new()
+                                .inner_margin(Margin::symmetric(14, 10))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(tr.chat_info)
+                                                .size(14.5)
+                                                .strong()
+                                                .color(pal.text_primary),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if icon_button(
+                                                    ui,
+                                                    Icon::Close,
+                                                    22.0,
+                                                    pal.icon_muted,
+                                                    pal.text_primary,
+                                                )
+                                                .clicked()
+                                                {
+                                                    self.chat_info_open = false;
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+
+                            ScrollArea::vertical()
+                                .id_salt(("tg_chat_info_scroll", active_chat.peer_id))
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    Frame::new()
+                                        .inner_margin(Margin::symmetric(16, 10))
+                                        .show(ui, |ui| {
+                                            ui.vertical_centered(|ui| {
+                                                let (av_r, _) = ui.allocate_exact_size(
+                                                    Vec2::splat(72.0),
+                                                    Sense::hover(),
+                                                );
+                                                if let Some(tex) = av_tex.as_ref().filter(|_| !self.config.streamer_mode) {
+                                                    ui.painter().image(
+                                                        tex.id(),
+                                                        av_r,
+                                                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                                        Color32::WHITE,
+                                                    );
+                                                } else {
+                                                    ui.painter().circle_filled(
+                                                        av_r.center(),
+                                                        36.0,
+                                                        avatar_color_for(active_chat.peer_id),
+                                                    );
+                                                    ui.painter().text(
+                                                        av_r.center(),
+                                                        Align2::CENTER_CENTER,
+                                                        initials_for(&active_chat.title),
+                                                        FontId::proportional(22.0),
+                                                        Color32::WHITE,
+                                                    );
+                                                }
+                                                ui.add_space(8.0);
+                                                ui.label(
+                                                    RichText::new(&active_chat.title)
+                                                        .size(15.0)
+                                                        .strong()
+                                                        .color(pal.text_primary),
+                                                );
+                                                if let Some(u) = &active_chat.username {
+                                                    let handle = if self.config.streamer_mode {
+                                                        "@••••••••".to_string()
+                                                    } else {
+                                                        format!("@{u}")
+                                                    };
+                                                    ui.label(
+                                                        RichText::new(handle)
+                                                            .size(12.2)
+                                                            .color(pal.accent),
+                                                    );
+                                                }
+                                                let meta = match (
+                                                    active_chat.member_count,
+                                                    info_data.online_count,
+                                                ) {
+                                                    (Some(m), Some(on)) => {
+                                                        format!("{m} members · {on} online")
+                                                    }
+                                                    (Some(m), None) => format!("{m} members"),
+                                                    _ => format!("Peer ID: {}", active_chat.peer_id),
+                                                };
+                                                ui.label(
+                                                    RichText::new(meta)
+                                                        .size(11.5)
+                                                        .color(pal.text_secondary),
+                                                );
+                                            });
+
+                                            if !info_data.about.is_empty() {
+                                                ui.add_space(10.0);
+                                                ui.label(
+                                                    RichText::new(tr.bio_label)
+                                                        .size(11.0)
+                                                        .color(pal.accent),
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&info_data.about)
+                                                            .size(12.2)
+                                                            .color(pal.text_primary),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            }
+                                        });
+
+                                    recessed_band(ui, 292.0, 6.0, pal.recessed_band);
+
+                                    // Shared Media Tabs: Photos | Files | Links | Deleted | Members
+                                    Frame::new()
+                                        .inner_margin(Margin::symmetric(10, 8))
+                                        .show(ui, |ui| {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                                                let mut tabs = vec![
+                                                    (ChatInfoTab::Photos, "Photos"),
+                                                    (ChatInfoTab::Files, "Files"),
+                                                    (ChatInfoTab::Links, "Links"),
+                                                    (ChatInfoTab::Deleted, "Deleted"),
+                                                ];
+                                                if !info_data.members.is_empty() {
+                                                    tabs.push((ChatInfoTab::Members, "Members"));
+                                                }
+                                                for (tab, lbl) in tabs {
+                                                    let active = self.chat_info_tab == tab;
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new(lbl)
+                                                                    .size(11.2)
+                                                                    .color(if active {
+                                                                        Color32::WHITE
+                                                                    } else {
+                                                                        pal.text_secondary
+                                                                    }),
+                                                            )
+                                                            .fill(if active {
+                                                                pal.switch_on
+                                                            } else {
+                                                                pal.search_fill
+                                                            })
+                                                            .corner_radius(CornerRadius::same(8)),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.chat_info_tab = tab;
+                                                    }
+                                                }
+                                            });
+                                            ui.add_space(8.0);
+
+                                            match self.chat_info_tab {
+                                                ChatInfoTab::Photos => {
+                                                    let photos: Vec<(String, String)> = chat_msgs_snap
+                                                        .iter()
+                                                        .filter(|m| m.attachment_is_image)
+                                                        .filter_map(|m| {
+                                                            m.attachment_path
+                                                                .as_ref()
+                                                                .map(|p| (p.clone(), m.text.clone()))
+                                                        })
+                                                        .collect();
+                                                    if photos.is_empty() {
+                                                        ui.label(
+                                                            RichText::new("No cached photos yet.")
+                                                                .size(12.0)
+                                                                .color(pal.text_secondary),
+                                                        );
+                                                    } else {
+                                                        for chunk in photos.chunks(2) {
+                                                            ui.horizontal(|ui| {
+                                                                for (p, cap) in chunk {
+                                                                    if let Some(tex) = self
+                                                                        .get_or_load_image_texture(
+                                                                            &ctx_c, p,
+                                                                        )
+                                                                    {
+                                                                        let r = ui.add(
+                                                                            egui::Image::from_texture(&tex)
+                                                                                .fit_to_exact_size(Vec2::new(124.0, 94.0))
+                                                                                .corner_radius(CornerRadius::same(6))
+                                                                                .sense(Sense::click()),
+                                                                        );
+                                                                        if r.clicked() {
+                                                                            info_open_lightbox =
+                                                                                Some((p.clone(), cap.clone()));
+                                                                        }
+                                                                    }
+                                                                }
+                                                            });
+                                                            ui.add_space(4.0);
+                                                        }
+                                                    }
+                                                }
+                                                ChatInfoTab::Files => {
+                                                    let files: Vec<&StoredMessage> = chat_msgs_snap
+                                                        .iter()
+                                                        .filter(|m| {
+                                                            !m.attachment_is_image
+                                                                && (m.attachment_name.is_some()
+                                                                    || m.attachment_path.is_some())
+                                                        })
+                                                        .collect();
+                                                    if files.is_empty() {
+                                                        ui.label(
+                                                            RichText::new("No files in this chat.")
+                                                                .size(12.0)
+                                                                .color(pal.text_secondary),
+                                                        );
+                                                    } else {
+                                                        for f in files {
+                                                            let fname = f
+                                                                .attachment_name
+                                                                .as_deref()
+                                                                .unwrap_or("File");
+                                                            let sz = f
+                                                                .attachment_size
+                                                                .map(format_file_size)
+                                                                .unwrap_or_default();
+                                                            if ui
+                                                                .button(
+                                                                    RichText::new(format!(
+                                                                        "📄 {} ({sz})",
+                                                                        truncate_str(fname, 24)
+                                                                    ))
+                                                                    .size(11.8),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                if let Some(p) = &f.attachment_path {
+                                                                    info_open_file = Some(p.clone());
+                                                                } else {
+                                                                    info_jump_msg_id = Some(f.msg_id);
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                ChatInfoTab::Links => {
+                                                    let mut links = Vec::new();
+                                                    for m in &chat_msgs_snap {
+                                                        if let Some(wp) = &m.webpage {
+                                                            links.push((
+                                                                wp.title
+                                                                    .clone()
+                                                                    .unwrap_or_else(|| wp.url.clone()),
+                                                                wp.url.clone(),
+                                                            ));
+                                                        } else {
+                                                            for (lbl, u) in
+                                                                extract_urls(&m.text, &m.entities)
+                                                            {
+                                                                links.push((lbl, u));
+                                                            }
+                                                        }
+                                                    }
+                                                    if links.is_empty() {
+                                                        ui.label(
+                                                            RichText::new("No shared links yet.")
+                                                                .size(12.0)
+                                                                .color(pal.text_secondary),
+                                                        );
+                                                    } else {
+                                                        for (lbl, u) in links.into_iter().take(30) {
+                                                            if ui
+                                                                .add(
+                                                                    egui::Button::new(
+                                                                        RichText::new(format!(
+                                                                            "🔗 {}",
+                                                                            truncate_str(&lbl, 30)
+                                                                        ))
+                                                                        .size(11.8)
+                                                                        .color(pal.accent),
+                                                                    )
+                                                                    .frame(false),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                info_open_url = Some(u);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                ChatInfoTab::Deleted => {
+                                                    let dels: Vec<&StoredMessage> = chat_msgs_snap
+                                                        .iter()
+                                                        .filter(|m| m.is_deleted)
+                                                        .collect();
+                                                    if dels.is_empty() {
+                                                        ui.label(
+                                                            RichText::new("No deleted messages archived in this chat.")
+                                                                .size(12.0)
+                                                                .color(pal.text_secondary),
+                                                        );
+                                                    } else {
+                                                        for d in dels {
+                                                            Frame::new()
+                                                                .fill(pal.bubble_deleted)
+                                                                .corner_radius(CornerRadius::same(7))
+                                                                .inner_margin(Margin::symmetric(8, 6))
+                                                                .show(ui, |ui| {
+                                                                    ui.horizontal(|ui| {
+                                                                        ui.label(
+                                                                            RichText::new(&d.sender_name)
+                                                                                .size(11.5)
+                                                                                .strong()
+                                                                                .color(Color32::from_rgb(245, 98, 114)),
+                                                                        );
+                                                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                                            if ui.small_button("Jump").clicked() {
+                                                                                info_jump_msg_id = Some(d.msg_id);
+                                                                            }
+                                                                        });
+                                                                    });
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            RichText::new(truncate_str(&d.text, 100))
+                                                                                .size(11.5)
+                                                                                .color(pal.text_primary),
+                                                                        )
+                                                                        .wrap(),
+                                                                    );
+                                                                });
+                                                            ui.add_space(4.0);
+                                                        }
+                                                    }
+                                                }
+                                                ChatInfoTab::Members => {
+                                                    for m in &info_data.members {
+                                                        ui.horizontal(|ui| {
+                                                            ui.label(
+                                                                RichText::new(&m.name)
+                                                                    .size(12.2)
+                                                                    .strong()
+                                                                    .color(pal.text_primary),
+                                                            );
+                                                            if m.is_admin {
+                                                                ui.label(
+                                                                    RichText::new("admin")
+                                                                        .size(10.5)
+                                                                        .color(pal.accent),
+                                                                );
+                                                            }
+                                                        });
+                                                        ui.label(
+                                                            RichText::new(&m.status)
+                                                                .size(10.8)
+                                                                .color(pal.text_secondary),
+                                                        );
+                                                        ui.add_space(4.0);
+                                                    }
+                                                }
+                                            }
+                                        });
+                                });
+                        });
+                }
+                if let Some(mid) = info_jump_msg_id {
+                    let now_sec = ui.input(|i| i.time);
+                    self.jump_to_message(active_chat.peer_id, mid, now_sec);
+                }
+                if let Some((p, cap)) = info_open_lightbox {
+                    self.lightbox_zoom = 1.0;
+                    self.lightbox_image = Some((p, cap));
+                }
+                if let Some(p) = info_open_file {
+                    open_path_in_os(std::path::Path::new(&p));
+                }
+                if let Some(u) = info_open_url {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(u));
+                }
+
                 // Handle Drag & Drop files onto the active chat window
                 let dropped: Vec<PathBuf> = ui.ctx().input(|i| {
                     i.raw
@@ -2386,6 +3290,25 @@ impl OnRustGramApp {
                             .stroke(Stroke::new(1.0, pal.hairline)),
                     )
                     .show(ui, |ui| {
+                        // Active file upload progress bar
+                        if let Some(tp) = self.active_transfers.get(&(active_chat.peer_id, 0)).cloned() {
+                            let frac = (tp.transferred as f32 / tp.total.max(1) as f32).clamp(0.0, 1.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "⬆ Uploading {} ({} / {})",
+                                        truncate_str(&tp.file_name, 26),
+                                        format_file_size(tp.transferred),
+                                        format_file_size(tp.total)
+                                    ))
+                                    .size(11.5)
+                                    .color(pal.accent),
+                                );
+                            });
+                            ui.add(egui::ProgressBar::new(frac).show_percentage());
+                            ui.add_space(5.0);
+                        }
+
                         // Editing message bar
                         if let Some((eid, orig_snippet)) = self.editing_msg.clone() {
                             ui.horizontal(|ui| {
@@ -2659,7 +3582,11 @@ impl OnRustGramApp {
                 let visible: Vec<StoredMessage> = msgs
                     .into_iter()
                     .filter(|m| {
-                        (!self.show_deleted_only || m.is_deleted)
+                        let topic_ok = self
+                            .selected_topic_id
+                            .is_none_or(|tid| m.topic_id == Some(tid) || m.msg_id == tid);
+                        topic_ok
+                            && (!self.show_deleted_only || m.is_deleted)
                             && (mf.is_empty()
                                 || m.text.to_lowercase().contains(&mf)
                                 || m.sender_name.to_lowercase().contains(&mf)
@@ -2895,6 +3822,38 @@ impl OnRustGramApp {
 
                                     let msg = &visible[v_idx];
                                     v_idx += 1;
+
+                                    // Local Regex Ad / Spam Hider (AyuGram-style collapsible filter)
+                                    let ad_key = (msg.chat_id, msg.msg_id);
+                                    if !msg.is_outgoing
+                                        && self.matches_ad_filter(&msg.text)
+                                        && !self.revealed_filtered_msgs.contains(&ad_key)
+                                    {
+                                        ui.horizontal(|ui| {
+                                            Frame::new()
+                                                .fill(pal.search_fill)
+                                                .corner_radius(CornerRadius::same(8))
+                                                .inner_margin(Margin::symmetric(10, 5))
+                                                .show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "🚫 Hidden by local Ad/Spam filter ({})",
+                                                                msg.sender_name
+                                                            ))
+                                                            .size(11.5)
+                                                            .color(pal.text_secondary),
+                                                        );
+                                                        if ui.small_button("Show").clicked() {
+                                                            self.revealed_filtered_msgs
+                                                                .insert(ad_key);
+                                                        }
+                                                    });
+                                                });
+                                        });
+                                        ui.add_space(4.0);
+                                        continue;
+                                    }
 
                                     let align = if msg.is_outgoing {
                                         Align::Max
@@ -3343,6 +4302,28 @@ impl OnRustGramApp {
                                                                     pending_download_id =
                                                                         Some(msg.msg_id);
                                                                 }
+                                                            }
+                                                            if let Some(tp) = self
+                                                                .active_transfers
+                                                                .get(&(msg.chat_id, msg.msg_id))
+                                                                .cloned()
+                                                            {
+                                                                let frac = (tp.transferred as f32
+                                                                    / tp.total.max(1) as f32)
+                                                                    .clamp(0.0, 1.0);
+                                                                ui.add_space(3.0);
+                                                                ui.add(
+                                                                    egui::ProgressBar::new(frac)
+                                                                        .text(format!(
+                                                                            "{} / {}",
+                                                                            format_file_size(
+                                                                                tp.transferred
+                                                                            ),
+                                                                            format_file_size(
+                                                                                tp.total
+                                                                            )
+                                                                        )),
+                                                                );
                                                             }
                                                             ui.add_space(4.0);
                                                         } else if let Some(media) = &msg.media_badge
@@ -4341,30 +5322,78 @@ impl OnRustGramApp {
                                 });
                             });
 
-                        // Expandable accounts list (matching Screenshot 2!)
+                        // Scrollable drawer body above the pinned footer so items never overlap the version label
+                        ScrollArea::vertical()
+                            .id_salt("tg_drawer_menu_scroll")
+                            .max_height((screen.height() - 196.0).max(180.0))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+
+                        // Expandable Multi-Account Switcher (matching Screenshot 2!)
                         if self.drawer_accounts_expanded {
-                            // Active account row
-                            let (r1, _) = ui.allocate_exact_size(
-                                Vec2::new(drawer_w, 40.0),
-                                Sense::click(),
-                            );
-                            let av1 = pos2(r1.left() + 34.0, r1.center().y);
-                            ui.painter()
-                                .circle_filled(av1, 13.0, avatar_color_for(acc_id));
-                            ui.painter().text(
-                                av1,
-                                Align2::CENTER_CENTER,
-                                initials_for(&acc_name),
-                                FontId::proportional(9.5),
-                                Color32::WHITE,
-                            );
-                            ui.painter().text(
-                                pos2(r1.left() + 62.0, r1.center().y),
-                                Align2::LEFT_CENTER,
-                                &acc_name,
-                                FontId::proportional(13.0),
-                                pal.text_primary,
-                            );
+                            let accounts_snap = self.config.accounts.clone();
+                            let active_acc_id = self.config.active_account_id.clone();
+                            let mut switch_target: Option<String> = None;
+
+                            for slot in accounts_snap {
+                                let is_active_slot = slot.id == active_acc_id;
+                                let display_label = if is_active_slot {
+                                    acc_name.clone()
+                                } else {
+                                    slot.label.clone()
+                                };
+                                let (r1, resp1) = ui.allocate_exact_size(
+                                    Vec2::new(drawer_w, 40.0),
+                                    Sense::click(),
+                                );
+                                if is_active_slot {
+                                    ui.painter().rect_filled(
+                                        r1,
+                                        CornerRadius::ZERO,
+                                        Color32::from_rgba_unmultiplied(94, 181, 247, 22),
+                                    );
+                                } else if resp1.hovered() {
+                                    ui.painter().rect_filled(r1, CornerRadius::ZERO, pal.hover_row);
+                                }
+                                let av1 = pos2(r1.left() + 34.0, r1.center().y);
+                                let av_seed = if is_active_slot { acc_id } else { slot.user_id.max(1) };
+                                ui.painter()
+                                    .circle_filled(av1, 13.0, avatar_color_for(av_seed));
+                                ui.painter().text(
+                                    av1,
+                                    Align2::CENTER_CENTER,
+                                    initials_for(&display_label),
+                                    FontId::proportional(9.5),
+                                    Color32::WHITE,
+                                );
+                                ui.painter().text(
+                                    pos2(r1.left() + 62.0, r1.center().y),
+                                    Align2::LEFT_CENTER,
+                                    truncate_str(&display_label, 22),
+                                    FontId::proportional(13.0),
+                                    if is_active_slot {
+                                        pal.accent
+                                    } else {
+                                        pal.text_primary
+                                    },
+                                );
+                                if is_active_slot {
+                                    ui.painter().text(
+                                        pos2(r1.right() - 16.0, r1.center().y),
+                                        Align2::RIGHT_CENTER,
+                                        "✓",
+                                        FontId::proportional(12.5),
+                                        pal.accent,
+                                    );
+                                } else if resp1.clicked() {
+                                    switch_target = Some(slot.id.clone());
+                                }
+                            }
+                            if let Some(tid) = switch_target {
+                                self.drawer_open = false;
+                                self.switch_to_account(&tid);
+                            }
 
                             // "+ Add Account" row
                             let (r2, resp2) = ui.allocate_exact_size(
@@ -4392,7 +5421,11 @@ impl OnRustGramApp {
                             );
                             if resp2.clicked() {
                                 self.drawer_open = false;
-                                self.open_auth_modal();
+                                if matches!(self.auth_stage, AuthStage::Authorized { .. }) {
+                                    self.add_new_account_slot();
+                                } else {
+                                    self.open_auth_modal();
+                                }
                             }
                         }
 
@@ -4498,6 +5531,26 @@ impl OnRustGramApp {
                             config_changed = true;
                         }
 
+                        // Streamer Mode 1-click privacy blur switch (Ctrl+Shift+S)
+                        if drawer_toggle_item(
+                            ui,
+                            drawer_w,
+                            Icon::Eye,
+                            tr.streamer_mode,
+                            &mut self.config.streamer_mode,
+                            pal,
+                        ) {
+                            config_changed = true;
+                        }
+
+                        // Lock App row (Ctrl+L)
+                        if drawer_menu_item(ui, drawer_w, Icon::Lock, tr.lock_now, pal).clicked() {
+                            self.lock_app_now();
+                        }
+                            });
+
+                        draw_hairline(ui, drawer_w, pal.hairline);
+
                         // Footer pinned to bottom of drawer
                         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                             Frame::new()
@@ -4512,7 +5565,7 @@ impl OnRustGramApp {
                                         .add(
                                             egui::Button::new(
                                                 RichText::new(format!(
-                                                    "Version 0.5.0 x64 – {}",
+                                                    "Version 1.0.0 x64 – {}",
                                                     tr.about
                                                 ))
                                                 .size(11.5)
@@ -4624,6 +5677,9 @@ impl OnRustGramApp {
                                         SettingsPage::Main => tr.settings,
                                         SettingsPage::OnRustGram => tr.onrustgram_settings,
                                         SettingsPage::ForensicFeed => tr.forensic_feed,
+                                        SettingsPage::AdFilters => tr.ad_spam_filter,
+                                        SettingsPage::Proxy => tr.proxy_settings,
+                                        SettingsPage::Passcode => tr.passcode_lock,
                                         SettingsPage::Notifications => tr.notifications,
                                         SettingsPage::ChatSettings => tr.chat_settings,
                                         SettingsPage::ChatFolders => tr.chat_folders,
@@ -4925,15 +5981,38 @@ impl OnRustGramApp {
                                                 ui,
                                                 modal_w,
                                                 Icon::Sliders,
-                                                tr.advanced,
-                                                None,
+                                                tr.proxy_settings,
+                                                Some(if self.config.proxy.enabled {
+                                                    "SOCKS5 On"
+                                                } else {
+                                                    "Direct"
+                                                }),
                                                 pal.icon_muted,
                                                 pal,
                                             )
                                             .clicked()
                                         {
                                             self.active_modal =
-                                                ActiveModal::Settings(SettingsPage::OnRustGram);
+                                                ActiveModal::Settings(SettingsPage::Proxy);
+                                        }
+                                        if matches_sq(tr.passcode_lock)
+                                            && modal_menu_row(
+                                                ui,
+                                                modal_w,
+                                                Icon::Lock,
+                                                tr.passcode_lock,
+                                                Some(if self.config.has_passcode() {
+                                                    "Protected"
+                                                } else {
+                                                    "Off"
+                                                }),
+                                                pal.icon_muted,
+                                                pal,
+                                            )
+                                            .clicked()
+                                        {
+                                            self.active_modal =
+                                                ActiveModal::Settings(SettingsPage::Passcode);
                                         }
                                         if matches_sq(tr.speakers_camera)
                                             && modal_menu_row(
@@ -5175,6 +6254,43 @@ impl OnRustGramApp {
                                         {
                                             self.active_modal =
                                                 ActiveModal::Settings(SettingsPage::ForensicFeed);
+                                        }
+                                        let ad_badge = if self.config.ad_filter_enabled {
+                                            format!("On ({})", self.config.ad_filter_patterns.len())
+                                        } else {
+                                            "Off".to_string()
+                                        };
+                                        if modal_menu_row(
+                                            ui,
+                                            modal_w,
+                                            Icon::Sliders,
+                                            tr.ad_spam_filter,
+                                            Some(&ad_badge),
+                                            pal.accent,
+                                            pal,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.active_modal =
+                                                ActiveModal::Settings(SettingsPage::AdFilters);
+                                        }
+                                        if modal_menu_row(
+                                            ui,
+                                            modal_w,
+                                            Icon::Lock,
+                                            tr.passcode_lock,
+                                            Some(if self.config.has_passcode() {
+                                                "Encrypted"
+                                            } else {
+                                                "Off"
+                                            }),
+                                            pal.accent,
+                                            pal,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.active_modal =
+                                                ActiveModal::Settings(SettingsPage::Passcode);
                                         }
 
                                         if !self.config.ghost.per_chat_ghost_disabled.is_empty() {
@@ -5472,6 +6588,285 @@ impl OnRustGramApp {
                                         }
                                     }
 
+                                    SettingsPage::AdFilters => {
+                                        config_changed |= drawer_toggle_item(
+                                            ui,
+                                            modal_w,
+                                            Icon::Sliders,
+                                            "Hide messages matching regex rules",
+                                            &mut self.config.ad_filter_enabled,
+                                            pal,
+                                        );
+                                        recessed_band(ui, modal_w, 8.0, pal.recessed_band);
+                                        Frame::new()
+                                            .inner_margin(Margin::symmetric(18, 12))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new("Active Regex Rules (click × to remove):")
+                                                        .size(12.2)
+                                                        .strong()
+                                                        .color(pal.text_primary),
+                                                );
+                                                ui.add_space(6.0);
+                                                let mut remove_idx = None;
+                                                for (i, pat) in
+                                                    self.config.ad_filter_patterns.iter().enumerate()
+                                                {
+                                                    let valid = Regex::new(pat).is_ok();
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            RichText::new(pat)
+                                                                .font(FontId::monospace(11.5))
+                                                                .color(if valid {
+                                                                    pal.accent
+                                                                } else {
+                                                                    Color32::from_rgb(239, 91, 91)
+                                                                }),
+                                                        );
+                                                        ui.with_layout(
+                                                            Layout::right_to_left(Align::Center),
+                                                            |ui| {
+                                                                if ui.small_button("×").clicked() {
+                                                                    remove_idx = Some(i);
+                                                                }
+                                                            },
+                                                        );
+                                                    });
+                                                }
+                                                if let Some(i) = remove_idx {
+                                                    self.config.ad_filter_patterns.remove(i);
+                                                    config_changed = true;
+                                                }
+                                                ui.add_space(10.0);
+                                                ui.horizontal(|ui| {
+                                                    ui.add(
+                                                        TextEdit::singleline(
+                                                            &mut self.new_ad_pattern,
+                                                        )
+                                                        .hint_text("e.g. (?i)(promo|casino|erid:)")
+                                                        .desired_width(240.0),
+                                                    );
+                                                    if ui.button("Add Rule").clicked() {
+                                                        let pat =
+                                                            self.new_ad_pattern.trim().to_string();
+                                                        if !pat.is_empty() {
+                                                            if Regex::new(&pat).is_ok() {
+                                                                self.config
+                                                                    .ad_filter_patterns
+                                                                    .push(pat);
+                                                                self.new_ad_pattern.clear();
+                                                                config_changed = true;
+                                                            } else {
+                                                                self.toast = Some((
+                                                                    "Invalid regex syntax.".into(),
+                                                                    true,
+                                                                ));
+                                                            }
+                                                        }
+                                                    }
+                                                });
+                                            });
+                                    }
+
+                                    SettingsPage::Proxy => {
+                                        config_changed |= drawer_toggle_item(
+                                            ui,
+                                            modal_w,
+                                            Icon::Sliders,
+                                            "Connect via SOCKS5 Proxy",
+                                            &mut self.config.proxy.enabled,
+                                            pal,
+                                        );
+                                        recessed_band(ui, modal_w, 8.0, pal.recessed_band);
+                                        Frame::new()
+                                            .inner_margin(Margin::symmetric(18, 12))
+                                            .show(ui, |ui| {
+                                                egui::Grid::new("tg_proxy_grid")
+                                                    .num_columns(2)
+                                                    .spacing([10.0, 8.0])
+                                                    .show(ui, |ui| {
+                                                        ui.label("Host:");
+                                                        if ui
+                                                            .add(
+                                                                TextEdit::singleline(
+                                                                    &mut self.config.proxy.host,
+                                                                )
+                                                                .hint_text("127.0.0.1")
+                                                                .desired_width(220.0),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            config_changed = true;
+                                                        }
+                                                        ui.end_row();
+                                                        ui.label("Port:");
+                                                        if ui
+                                                            .add(
+                                                                TextEdit::singleline(
+                                                                    &mut self.proxy_port_str,
+                                                                )
+                                                                .hint_text("1080")
+                                                                .desired_width(100.0),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            if let Ok(p) =
+                                                                self.proxy_port_str.trim().parse::<u16>()
+                                                            {
+                                                                self.config.proxy.port = p;
+                                                                config_changed = true;
+                                                            }
+                                                        }
+                                                        ui.end_row();
+                                                        ui.label("Username:");
+                                                        if ui
+                                                            .add(
+                                                                TextEdit::singleline(
+                                                                    &mut self.config.proxy.username,
+                                                                )
+                                                                .hint_text("(optional)")
+                                                                .desired_width(220.0),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            config_changed = true;
+                                                        }
+                                                        ui.end_row();
+                                                        ui.label("Password:");
+                                                        if ui
+                                                            .add(
+                                                                TextEdit::singleline(
+                                                                    &mut self.config.proxy.password,
+                                                                )
+                                                                .password(true)
+                                                                .hint_text("(optional)")
+                                                                .desired_width(220.0),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            config_changed = true;
+                                                        }
+                                                        ui.end_row();
+                                                    });
+                                                ui.add_space(10.0);
+                                                let eff = self
+                                                    .config
+                                                    .proxy
+                                                    .to_socks5_url()
+                                                    .unwrap_or_else(|| "Direct MTProto connection".into());
+                                                ui.label(
+                                                    RichText::new(format!("Active route: {eff}"))
+                                                        .size(11.5)
+                                                        .color(pal.accent),
+                                                );
+                                                ui.add_space(4.0);
+                                                ui.label(
+                                                    RichText::new("Applies automatically on next connection / QR login.")
+                                                        .size(11.0)
+                                                        .color(pal.text_secondary),
+                                                );
+                                            });
+                                    }
+
+                                    SettingsPage::Passcode => {
+                                        Frame::new()
+                                            .inner_margin(Margin::symmetric(18, 12))
+                                            .show(ui, |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(
+                                                            "Protect OnRustGram with a local passcode. When locked (Ctrl+L or on restart), your Telegram session keys are encrypted on disk with ChaCha20-Poly1305.",
+                                                        )
+                                                        .size(12.2)
+                                                        .color(pal.text_secondary),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                                ui.add_space(10.0);
+                                                if self.config.has_passcode() {
+                                                    ui.label(
+                                                        RichText::new("🔒 Passcode lock is ACTIVE")
+                                                            .size(13.0)
+                                                            .strong()
+                                                            .color(Color32::from_rgb(90, 210, 128)),
+                                                    );
+                                                    ui.add_space(8.0);
+                                                    ui.horizontal(|ui| {
+                                                        if ui.button("Lock Now (Ctrl+L)").clicked()
+                                                        {
+                                                            self.lock_app_now();
+                                                        }
+                                                        if ui
+                                                            .button(
+                                                                RichText::new("Disable Passcode")
+                                                                    .color(Color32::from_rgb(
+                                                                        239, 91, 91,
+                                                                    )),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            self.clear_passcode();
+                                                        }
+                                                    });
+                                                } else {
+                                                    ui.label("New passcode (4+ chars):");
+                                                    ui.add(
+                                                        TextEdit::singleline(
+                                                            &mut self.passcode_new_input,
+                                                        )
+                                                        .password(true)
+                                                        .desired_width(240.0),
+                                                    );
+                                                    ui.add_space(6.0);
+                                                    ui.label("Confirm passcode:");
+                                                    ui.add(
+                                                        TextEdit::singleline(
+                                                            &mut self.passcode_confirm_input,
+                                                        )
+                                                        .password(true)
+                                                        .desired_width(240.0),
+                                                    );
+                                                    ui.add_space(10.0);
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new(
+                                                                    "Enable Passcode & Encryption",
+                                                                )
+                                                                .color(Color32::WHITE),
+                                                            )
+                                                            .fill(pal.switch_on),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        let p1 = self
+                                                            .passcode_new_input
+                                                            .trim()
+                                                            .to_string();
+                                                        let p2 = self
+                                                            .passcode_confirm_input
+                                                            .trim()
+                                                            .to_string();
+                                                        if p1.len() < 4 {
+                                                            self.toast = Some((
+                                                                "Passcode must be at least 4 characters.".into(),
+                                                                true,
+                                                            ));
+                                                        } else if p1 != p2 {
+                                                            self.toast = Some((
+                                                                "Passcodes do not match.".into(),
+                                                                true,
+                                                            ));
+                                                        } else {
+                                                            self.passcode_new_input.clear();
+                                                            self.passcode_confirm_input.clear();
+                                                            self.set_new_passcode(&p1);
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                    }
+
                                     SettingsPage::Notifications => {
                                         config_changed |= drawer_toggle_item(
                                             ui,
@@ -5487,6 +6882,14 @@ impl OnRustGramApp {
                                             Icon::Speaker,
                                             "Play notification sounds",
                                             &mut self.config.notification_sounds,
+                                            pal,
+                                        );
+                                        config_changed |= drawer_toggle_item(
+                                            ui,
+                                            modal_w,
+                                            Icon::ArchiveBox,
+                                            "Keep running in Windows System Tray",
+                                            &mut self.config.minimize_to_tray,
                                             pal,
                                         );
                                         config_changed |= drawer_toggle_item(
@@ -5565,6 +6968,26 @@ impl OnRustGramApp {
                                         {
                                             self.viewing_archive = true;
                                             self.active_modal = ActiveModal::None;
+                                        }
+                                        let cf_count = self.custom_folders.len().to_string();
+                                        if modal_menu_row(
+                                            ui,
+                                            modal_w,
+                                            Icon::Folder,
+                                            "Sync Telegram Custom Folders",
+                                            Some(&cf_count),
+                                            pal.accent,
+                                            pal,
+                                        )
+                                        .clicked()
+                                        {
+                                            let _ = self
+                                                .cmd_tx
+                                                .send(BackendCommand::LoadDialogFilters);
+                                            self.toast = Some((
+                                                "Requested custom folders from Telegram.".into(),
+                                                false,
+                                            ));
                                         }
                                         ui.add_space(10.0);
                                     }
@@ -6753,10 +8176,85 @@ impl OnRustGramApp {
                                         )
                                         .clicked()
                                     {
-                                        let _ = self.store.save_config(&self.config);
+                                        let _ = self.root_store.save_config(&self.config);
                                         self.start_qr_login();
                                     }
                                 });
+                            }
+
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                let proxy_label = if self.show_proxy_in_auth {
+                                    "▾ SOCKS5 Proxy"
+                                } else {
+                                    "▸ SOCKS5 Proxy"
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(proxy_label)
+                                                .size(11.5)
+                                                .color(pal.accent),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    self.show_proxy_in_auth = !self.show_proxy_in_auth;
+                                }
+                                if self.config.proxy.enabled {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "({}:{})",
+                                            self.config.proxy.host, self.config.proxy.port
+                                        ))
+                                        .size(11.0)
+                                        .color(Color32::from_rgb(90, 210, 128)),
+                                    );
+                                }
+                            });
+                            if self.show_proxy_in_auth {
+                                ui.add_space(4.0);
+                                let mut proxy_dirty = false;
+                                if ui
+                                    .checkbox(&mut self.config.proxy.enabled, "Use SOCKS5 proxy")
+                                    .changed()
+                                {
+                                    proxy_dirty = true;
+                                }
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(
+                                            TextEdit::singleline(&mut self.config.proxy.host)
+                                                .hint_text("127.0.0.1")
+                                                .desired_width(150.0),
+                                        )
+                                        .changed()
+                                    {
+                                        proxy_dirty = true;
+                                    }
+                                    ui.label(":");
+                                    if ui
+                                        .add(
+                                            TextEdit::singleline(&mut self.proxy_port_str)
+                                                .hint_text("1080")
+                                                .desired_width(60.0),
+                                        )
+                                        .changed()
+                                    {
+                                        if let Ok(p) = self.proxy_port_str.trim().parse::<u16>() {
+                                            self.config.proxy.port = p;
+                                            proxy_dirty = true;
+                                        }
+                                    }
+                                    if ui.small_button("Apply").clicked() {
+                                        proxy_dirty = true;
+                                    }
+                                });
+                                if proxy_dirty {
+                                    let ctx_c = ui.ctx().clone();
+                                    self.persist_config(&ctx_c);
+                                }
                             }
                         }
                     });
@@ -7657,12 +9155,160 @@ impl eframe::App for OnRustGramApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.drain_backend_events();
 
-        // Global Telegram Desktop keyboard shortcuts (Ctrl+K/F search, Ctrl+V image paste, Esc)
-        let (ctrl_k, ctrl_v, esc) = ui.ctx().input(|i| {
+        // Poll Windows System Tray menu & click actions
+        if let Some(tray) = self.tray.as_ref() {
+            let actions = tray.poll_actions();
+            let ctx = ui.ctx().clone();
+            for act in actions {
+                match act {
+                    TrayAction::ShowWindow => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                    TrayAction::ToggleGhost => {
+                        self.config.ghost.ghost_mode = !self.config.ghost.ghost_mode;
+                        self.persist_config(&ctx);
+                    }
+                    TrayAction::LockApp => {
+                        self.lock_app_now();
+                    }
+                    TrayAction::Quit => {
+                        if let Some(key) = self.active_crypto_key.as_ref() {
+                            for acc in &self.config.accounts {
+                                let p = self.data_dir.join(&acc.session_file);
+                                let _ = encrypt_file_in_place(&p, key);
+                            }
+                        }
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+            }
+        }
+
+        // Encrypt session on close if passcode lock is active; support minimize-to-tray
+        if ui.ctx().input(|i| i.viewport().close_requested()) {
+            if self.config.minimize_to_tray && self.tray.is_some() {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                return;
+            } else if let Some(key) = self.active_crypto_key.as_ref() {
+                for acc in &self.config.accounts {
+                    let p = self.data_dir.join(&acc.session_file);
+                    let _ = encrypt_file_in_place(&p, key);
+                }
+            }
+        }
+
+        // Local Passcode Lock Screen — blocks entire UI until unlocked
+        if self.app_locked {
+            let pal = self.palette();
+            egui::CentralPanel::default()
+                .frame(Frame::new().fill(pal.chat_canvas))
+                .show(ui, |ui| {
+                    ui.centered_and_justified(|ui| {
+                        Frame::new()
+                            .fill(pal.sidebar_bg)
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::same(28))
+                            .show(ui, |ui| {
+                                ui.set_max_width(340.0);
+                                ui.vertical_centered(|ui| {
+                                    let (ic_r, _) =
+                                        ui.allocate_exact_size(Vec2::splat(48.0), Sense::hover());
+                                    ui.painter().circle_filled(
+                                        ic_r.center(),
+                                        24.0,
+                                        pal.switch_on,
+                                    );
+                                    paint_icon(
+                                        ui.painter(),
+                                        ic_r.shrink(12.0),
+                                        Icon::Lock,
+                                        Color32::WHITE,
+                                    );
+                                    ui.add_space(12.0);
+                                    ui.label(
+                                        RichText::new("OnRustGram is Locked")
+                                            .size(18.0)
+                                            .strong()
+                                            .color(pal.text_primary),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "Enter your local passcode to decrypt sessions and continue.",
+                                        )
+                                        .size(12.2)
+                                        .color(pal.text_secondary),
+                                    );
+                                    ui.add_space(14.0);
+                                    let resp = ui.add(
+                                        TextEdit::singleline(&mut self.unlock_input)
+                                            .password(true)
+                                            .hint_text("Enter passcode...")
+                                            .desired_width(240.0),
+                                    );
+                                    let enter = resp.lost_focus()
+                                        && ui.input(|i| i.key_pressed(Key::Enter));
+                                    ui.add_space(10.0);
+                                    if let Some(err) = &self.unlock_error {
+                                        ui.label(
+                                            RichText::new(err)
+                                                .size(12.0)
+                                                .color(Color32::from_rgb(239, 91, 91)),
+                                        );
+                                        ui.add_space(6.0);
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Unlock")
+                                                    .size(13.5)
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(pal.switch_on)
+                                            .min_size(Vec2::new(140.0, 34.0)),
+                                        )
+                                        .clicked()
+                                        || enter
+                                    {
+                                        self.attempt_unlock();
+                                    }
+                                });
+                            });
+                    });
+                });
+            return;
+        }
+
+        // Global Telegram Desktop keyboard shortcuts (Ctrl+K/F search, Ctrl+V paste, Ctrl+Shift+S Streamer Mode, Ctrl+L Lock, Esc)
+        let (ctrl_k, ctrl_v, ctrl_shift_s, ctrl_l, esc) = ui.ctx().input(|i| {
             let ck = i.modifiers.command && (i.key_pressed(Key::K) || i.key_pressed(Key::F));
             let cv = i.modifiers.command && i.key_pressed(Key::V);
-            (ck, cv, i.key_pressed(Key::Escape))
+            let css = i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::S);
+            let cl = i.modifiers.command && i.key_pressed(Key::L);
+            (ck, cv, css, cl, i.key_pressed(Key::Escape))
         });
+        if ctrl_shift_s {
+            self.config.streamer_mode = !self.config.streamer_mode;
+            let ctx_c = ui.ctx().clone();
+            self.persist_config(&ctx_c);
+            self.toast = Some((
+                if self.config.streamer_mode {
+                    "Streamer Mode ON (avatars, handles & previews masked).".into()
+                } else {
+                    "Streamer Mode OFF.".into()
+                },
+                false,
+            ));
+        }
+        if ctrl_l {
+            self.lock_app_now();
+        }
         if ctrl_k {
             self.viewing_archive = false;
             self.focus_chat_search = true;

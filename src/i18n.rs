@@ -104,6 +104,12 @@ pub struct Strings {
     pub draft_prefix: &'static str,
     pub forwarded_from_label: &'static str,
     pub mark_read_after_reply: &'static str,
+    pub streamer_mode: &'static str,
+    pub proxy_settings: &'static str,
+    pub passcode_lock: &'static str,
+    pub lock_now: &'static str,
+    pub ad_spam_filter: &'static str,
+    pub chat_info: &'static str,
 }
 
 pub fn strings(lang: UiLanguage) -> Strings {
@@ -189,6 +195,12 @@ pub fn strings(lang: UiLanguage) -> Strings {
             draft_prefix: "Draft:",
             forwarded_from_label: "Forwarded from",
             mark_read_after_reply: "Mark chat read automatically after I reply",
+            streamer_mode: "Streamer Mode",
+            proxy_settings: "SOCKS5 Proxy",
+            passcode_lock: "Local Passcode & Encryption",
+            lock_now: "Lock App",
+            ad_spam_filter: "Local Ad / Spam Filter",
+            chat_info: "Chat Info",
         },
         UiLanguage::Russian => Strings {
             search: "Поиск",
@@ -271,6 +283,12 @@ pub fn strings(lang: UiLanguage) -> Strings {
             draft_prefix: "Черновик:",
             forwarded_from_label: "Переслано от",
             mark_read_after_reply: "Отмечать прочитанным после моего ответа",
+            streamer_mode: "Режим стримера",
+            proxy_settings: "SOCKS5 Прокси",
+            passcode_lock: "Код-пароль и шифрование",
+            lock_now: "Заблокировать",
+            ad_spam_filter: "Фильтр рекламы и спама",
+            chat_info: "Информация о чате",
         },
     }
 }

@@ -15,7 +15,7 @@ const CONFIG_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("config"
 const CHATS_TABLE: TableDefinition<i64, &[u8]> = TableDefinition::new("chats");
 const MESSAGES_TABLE: TableDefinition<(i64, i32), &[u8]> = TableDefinition::new("messages");
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ArchiveStore {
     db: Arc<Database>,
 }
@@ -879,5 +879,56 @@ mod tests {
         assert_eq!(feed[0].2.edit_history.len(), 1);
 
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn proxy_url_and_custom_folder_matching() {
+        let mut proxy = crate::models::ProxyConfig::default();
+        assert_eq!(proxy.to_socks5_url(), None);
+        proxy.enabled = true;
+        proxy.host = "127.0.0.1".into();
+        proxy.port = 9050;
+        assert_eq!(
+            proxy.to_socks5_url().as_deref(),
+            Some("socks5://127.0.0.1:9050")
+        );
+        proxy.username = "alice".into();
+        proxy.password = "secret".into();
+        assert_eq!(
+            proxy.to_socks5_url().as_deref(),
+            Some("socks5://alice:secret@127.0.0.1:9050")
+        );
+
+        let folder = crate::models::CustomFolder {
+            id: 2,
+            title: "Work".into(),
+            include_peer_ids: vec![101],
+            exclude_peer_ids: vec![202],
+            contacts: false,
+            non_contacts: false,
+            groups: true,
+            broadcasts: false,
+            bots: false,
+            exclude_archived: true,
+            exclude_read: false,
+        };
+        let included_user = ChatSummary {
+            peer_id: 101,
+            kind: ChatKind::User,
+            ..Default::default()
+        };
+        let excluded_group = ChatSummary {
+            peer_id: 202,
+            kind: ChatKind::Group,
+            ..Default::default()
+        };
+        let normal_group = ChatSummary {
+            peer_id: 303,
+            kind: ChatKind::Group,
+            ..Default::default()
+        };
+        assert!(folder.matches_chat(&included_user));
+        assert!(!folder.matches_chat(&excluded_group));
+        assert!(folder.matches_chat(&normal_group));
     }
 }

@@ -1,9 +1,9 @@
 [package]
 name = "OnRustGram"
-version = "0.6.0"
+version = "1.0.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
-description = "Clean-room Rust desktop Telegram client with authentic Telegram/AyuGram Night Mode UI, Ghost Mode, Anti-Delete, and Edit History."
+description = "Clean-room Rust desktop Telegram client with authentic Telegram/AyuGram Night Mode UI, Ghost Mode, Anti-Delete, Edit Diffs, Multi-Account, Proxy & Passcode Encryption."
 
 [[bin]]
 name = "OnRustGram"
@@ -13,6 +13,7 @@ path = "src/main.rs"
 anyhow = "1"
 arboard = "3"
 base64 = "0.23"
+chacha20poly1305 = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
 directories = "6"
 eframe = { version = "0.38", default-features = false, features = [
@@ -25,16 +26,23 @@ eframe = { version = "0.38", default-features = false, features = [
 ] }
 egui = "0.38"
 grammers-client = "0.12"
-grammers-mtsender = "0.12"
+grammers-mtsender = { version = "0.12", features = ["proxy"] }
 grammers-session = { version = "0.12", default-features = false, features = ["serde"] }
 grammers-tl-types = "0.12"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+notify-rust = "4"
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 redb = "5"
+regex = "1"
 rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 tokio = { version = "1", features = ["fs", "rt-multi-thread", "macros", "sync", "time"] }
+tray-icon = "0.21"
+
+[build-dependencies]
+winres = "0.1"
 
 [profile.release]
 opt-level = 3

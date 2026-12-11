@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod app_icon;
+mod crypto;
 mod demo;
 mod i18n;
 mod icons;
@@ -8,6 +10,7 @@ mod richtext;
 mod session;
 mod storage;
 mod telegram;
+mod tray;
 mod ui;
 
 use std::path::PathBuf;
@@ -40,6 +43,7 @@ fn main() -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("OnRustGram")
+            .with_icon(app_icon::viewport_icon_data())
             .with_inner_size([1280.0, 760.0])
             .with_min_inner_size([840.0, 540.0]),
         ..Default::default()

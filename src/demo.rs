@@ -1,6 +1,7 @@
 use crate::models::{
-    CallLogEntry, ChatKind, ChatSummary, ContactEntry, EditRevision, PollData, PollOptionData,
-    ReactionEntry, StoredMessage, WebPagePreview, now_unix,
+    CallLogEntry, ChatInfoData, ChatKind, ChatMemberInfo, ChatSummary, ContactEntry, EditRevision,
+    ForumTopicEntry, PollData, PollOptionData, ReactionEntry, StoredMessage, WebPagePreview,
+    now_unix,
 };
 use crate::richtext::parse_outgoing_markdown;
 use crate::storage::ArchiveStore;
@@ -33,6 +34,7 @@ pub fn seed_demo_sandbox(store: &ArchiveStore) -> anyhow::Result<Vec<ChatSummary
             deleted_count: 1,
             edited_count: 1,
             pinned: true,
+            is_forum: false,
         },
         ChatSummary {
             peer_id: -900_002,
@@ -44,7 +46,7 @@ pub fn seed_demo_sandbox(store: &ArchiveStore) -> anyhow::Result<Vec<ChatSummary
             avatar_path: None,
             member_count: Some(28),
             pinned_message: Some(
-                "OnRustGram v0.6: Rich Markdown, Reactions, Polls, No-Quote Forward & Visual Edit Diff live!".into(),
+                "OnRustGram v1.0: Chat Info Panel, Multi-Account, Folders/Topics, Proxy, Streamer Mode & Passcode Lock live!".into(),
             ),
             pinned_message_id: Some(201),
             draft_text: None,
@@ -56,6 +58,7 @@ pub fn seed_demo_sandbox(store: &ArchiveStore) -> anyhow::Result<Vec<ChatSummary
             deleted_count: 1,
             edited_count: 1,
             pinned: true,
+            is_forum: true,
         },
         ChatSummary {
             peer_id: -1_000_000_900_003,
@@ -77,6 +80,7 @@ pub fn seed_demo_sandbox(store: &ArchiveStore) -> anyhow::Result<Vec<ChatSummary
             deleted_count: 0,
             edited_count: 0,
             pinned: true,
+            is_forum: false,
         },
         ChatSummary {
             peer_id: 900_004,
@@ -98,6 +102,7 @@ pub fn seed_demo_sandbox(store: &ArchiveStore) -> anyhow::Result<Vec<ChatSummary
             deleted_count: 0,
             edited_count: 0,
             pinned: false,
+            is_forum: false,
         },
         ChatSummary {
             peer_id: 900_005,
@@ -119,6 +124,7 @@ pub fn seed_demo_sandbox(store: &ArchiveStore) -> anyhow::Result<Vec<ChatSummary
             deleted_count: 0,
             edited_count: 0,
             pinned: false,
+            is_forum: false,
         },
         ChatSummary {
             peer_id: -900_006,
@@ -142,6 +148,7 @@ pub fn seed_demo_sandbox(store: &ArchiveStore) -> anyhow::Result<Vec<ChatSummary
             deleted_count: 0,
             edited_count: 0,
             pinned: false,
+            is_forum: false,
         },
         // ── Archived Chats / Groups / Channels (folder_id = 1) ──
         ChatSummary {
@@ -164,6 +171,7 @@ pub fn seed_demo_sandbox(store: &ArchiveStore) -> anyhow::Result<Vec<ChatSummary
             deleted_count: 0,
             edited_count: 0,
             pinned: false,
+            is_forum: false,
         },
         ChatSummary {
             peer_id: -910_002,
@@ -185,6 +193,7 @@ pub fn seed_demo_sandbox(store: &ArchiveStore) -> anyhow::Result<Vec<ChatSummary
             deleted_count: 0,
             edited_count: 0,
             pinned: false,
+            is_forum: false,
         },
         ChatSummary {
             peer_id: -1_000_000_910_003,
@@ -206,6 +215,7 @@ pub fn seed_demo_sandbox(store: &ArchiveStore) -> anyhow::Result<Vec<ChatSummary
             deleted_count: 0,
             edited_count: 0,
             pinned: false,
+            is_forum: false,
         },
         ChatSummary {
             peer_id: -910_004,
@@ -227,6 +237,7 @@ pub fn seed_demo_sandbox(store: &ArchiveStore) -> anyhow::Result<Vec<ChatSummary
             deleted_count: 0,
             edited_count: 0,
             pinned: false,
+            is_forum: false,
         },
     ];
 
@@ -578,4 +589,92 @@ pub fn demo_calls() -> Vec<CallLogEntry> {
             missed: false,
         },
     ]
+}
+
+pub fn demo_forum_topics(peer_id: i64) -> Vec<ForumTopicEntry> {
+    if peer_id != -900_002 {
+        return Vec::new();
+    }
+    vec![
+        ForumTopicEntry {
+            id: 1,
+            title: "# General".into(),
+            unread_count: 3,
+            closed: false,
+            pinned: true,
+            top_message: 206,
+        },
+        ForumTopicEntry {
+            id: 2,
+            title: "MTProto & Privacy".into(),
+            unread_count: 2,
+            closed: false,
+            pinned: false,
+            top_message: 205,
+        },
+        ForumTopicEntry {
+            id: 3,
+            title: "Benchmarks".into(),
+            unread_count: 0,
+            closed: false,
+            pinned: false,
+            top_message: 204,
+        },
+    ]
+}
+
+pub fn demo_chat_info(chat: &ChatSummary) -> ChatInfoData {
+    let about = match chat.peer_id {
+        -900_002 => "Open-source Rust systems engineering & MTProto architecture group (GPLv3).".into(),
+        900_001 => "Systems & Rust developer · GMT+5".into(),
+        -1_000_000_900_003 => "Official release updates for OnRustGram Desktop (pure Rust).".into(),
+        _ => chat
+            .pinned_message
+            .clone()
+            .unwrap_or_else(|| "Telegram chat synced locally in OnRustGram.".into()),
+    };
+    let members = if chat.kind == ChatKind::Group {
+        vec![
+            ChatMemberInfo {
+                user_id: 77,
+                name: "Elena K.".into(),
+                username: Some("elena_rs".into()),
+                is_admin: true,
+                status: "online".into(),
+            },
+            ChatMemberInfo {
+                user_id: 88,
+                name: "Dmitry K.".into(),
+                username: Some("dmitry_k".into()),
+                is_admin: true,
+                status: "online".into(),
+            },
+            ChatMemberInfo {
+                user_id: 900_001,
+                name: "Alex Mercer".into(),
+                username: Some("alex_dev".into()),
+                is_admin: false,
+                status: "last seen recently".into(),
+            },
+            ChatMemberInfo {
+                user_id: 99,
+                name: "Nurali".into(),
+                username: Some("nurali_cs".into()),
+                is_admin: false,
+                status: "last seen 2m ago".into(),
+            },
+        ]
+    } else {
+        Vec::new()
+    };
+    ChatInfoData {
+        peer_id: chat.peer_id,
+        about,
+        online_count: if chat.kind == ChatKind::Group {
+            Some(5)
+        } else {
+            None
+        },
+        members,
+    }
 }

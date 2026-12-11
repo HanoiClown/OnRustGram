@@ -81,6 +81,147 @@ impl GhostSettings {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ProxyConfig {
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host: "127.0.0.1".to_string(),
+            port: 1080,
+            username: String::new(),
+            password: String::new(),
+        }
+    }
+}
+
+impl ProxyConfig {
+    pub fn to_socks5_url(&self) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        let host = self.host.trim();
+        if host.is_empty() || self.port == 0 {
+            return None;
+        }
+        let user = self.username.trim();
+        if user.is_empty() {
+            Some(format!("socks5://{host}:{}", self.port))
+        } else {
+            Some(format!(
+                "socks5://{user}:{}@{host}:{}",
+                self.password, self.port
+            ))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AccountSlot {
+    pub id: String,
+    pub label: String,
+    pub username: Option<String>,
+    pub user_id: i64,
+    pub session_file: String,
+    pub db_file: String,
+}
+
+impl Default for AccountSlot {
+    fn default() -> Self {
+        Self {
+            id: "primary".to_string(),
+            label: "Primary Account".to_string(),
+            username: None,
+            user_id: 0,
+            session_file: "telegram_session.json".to_string(),
+            db_file: "onrustgram_archive.redb".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomFolder {
+    pub id: i32,
+    pub title: String,
+    pub include_peer_ids: Vec<i64>,
+    pub exclude_peer_ids: Vec<i64>,
+    pub contacts: bool,
+    pub non_contacts: bool,
+    pub groups: bool,
+    pub broadcasts: bool,
+    pub bots: bool,
+    pub exclude_archived: bool,
+    pub exclude_read: bool,
+}
+
+impl CustomFolder {
+    pub fn matches_chat(&self, chat: &ChatSummary) -> bool {
+        if self.exclude_peer_ids.contains(&chat.peer_id) {
+            return false;
+        }
+        if self.include_peer_ids.contains(&chat.peer_id) {
+            return true;
+        }
+        if self.exclude_archived && chat.is_archived() {
+            return false;
+        }
+        if self.exclude_read && chat.unread_count == 0 {
+            return false;
+        }
+        match chat.kind {
+            ChatKind::User | ChatKind::SavedMessages => self.contacts || self.non_contacts || self.bots,
+            ChatKind::Group => self.groups,
+            ChatKind::Channel => self.broadcasts,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ForumTopicEntry {
+    pub id: i32,
+    pub title: String,
+    pub unread_count: i32,
+    pub closed: bool,
+    pub pinned: bool,
+    pub top_message: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatMemberInfo {
+    pub user_id: i64,
+    pub name: String,
+    pub username: Option<String>,
+    pub is_admin: bool,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatInfoData {
+    pub peer_id: i64,
+    pub about: String,
+    pub online_count: Option<i32>,
+    pub members: Vec<ChatMemberInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferProgress {
+    pub chat_id: i64,
+    pub msg_id: i32,
+    pub file_name: String,
+    pub transferred: u64,
+    pub total: u64,
+    pub is_upload: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -96,10 +237,19 @@ pub struct AppConfig {
     pub notifications_enabled: bool,
     pub notification_sounds: bool,
     pub mute_archived: bool,
+    pub minimize_to_tray: bool,
     pub show_seconds_in_time: bool,
     pub compact_bubbles: bool,
     pub auto_download_photos: bool,
     pub show_folder_tabs: bool,
+    pub proxy: ProxyConfig,
+    pub streamer_mode: bool,
+    pub passcode_salt: Option<String>,
+    pub passcode_hash: Option<String>,
+    pub ad_filter_enabled: bool,
+    pub ad_filter_patterns: Vec<String>,
+    pub active_account_id: String,
+    pub accounts: Vec<AccountSlot>,
 }
 
 impl Default for AppConfig {
@@ -117,15 +267,37 @@ impl Default for AppConfig {
             notifications_enabled: true,
             notification_sounds: true,
             mute_archived: true,
+            minimize_to_tray: false,
             show_seconds_in_time: true,
             compact_bubbles: false,
             auto_download_photos: true,
             show_folder_tabs: false,
+            proxy: ProxyConfig::default(),
+            streamer_mode: false,
+            passcode_salt: None,
+            passcode_hash: None,
+            ad_filter_enabled: false,
+            ad_filter_patterns: vec![
+                r"(?i)(#ad\b|#реклама|erid:|1win\b)".to_string(),
+            ],
+            active_account_id: "primary".to_string(),
+            accounts: vec![AccountSlot::default()],
         }
     }
 }
 
 impl AppConfig {
+    pub fn has_passcode(&self) -> bool {
+        self.passcode_salt.is_some() && self.passcode_hash.is_some()
+    }
+
+    pub fn active_account(&self) -> AccountSlot {
+        self.accounts
+            .iter()
+            .find(|a| a.id == self.active_account_id)
+            .cloned()
+            .unwrap_or_default()
+    }
     /// Resolves effective Telegram API credentials:
     /// 1. User's custom saved credentials (if provided)
     /// 2. Compile-time `ONRUSTGRAM_API_ID` / `ONRUSTGRAM_API_HASH` env vars
@@ -188,6 +360,7 @@ pub struct ChatSummary {
     pub deleted_count: usize,
     pub edited_count: usize,
     pub pinned: bool,
+    pub is_forum: bool,
 }
 
 impl Default for ChatSummary {
@@ -212,6 +385,7 @@ impl Default for ChatSummary {
             deleted_count: 0,
             edited_count: 0,
             pinned: false,
+            is_forum: false,
         }
     }
 }
@@ -287,6 +461,7 @@ pub struct StoredMessage {
     pub timestamp: i64,
     pub is_outgoing: bool,
     pub reply_to_msg_id: Option<i32>,
+    pub topic_id: Option<i32>,
     pub is_deleted: bool,
     pub deleted_at: Option<i64>,
     pub edit_history: Vec<EditRevision>,
@@ -315,6 +490,7 @@ impl Default for StoredMessage {
             timestamp: 0,
             is_outgoing: false,
             reply_to_msg_id: None,
+            topic_id: None,
             is_deleted: false,
             deleted_at: None,
             edit_history: Vec::new(),
@@ -329,6 +505,7 @@ pub enum ChatFolderTab {
     Direct,
     Groups,
     Channels,
+    Custom(i32),
 }
 
 pub fn format_file_size(bytes: u64) -> String {

@@ -2,7 +2,7 @@
 
 **Project:** `OnRustGram` (`C:\Users\tima1\.gemini\antigravity\scratch\OnRustGram`)  
 **Repository:** https://github.com/HanoiClown/OnRustGram  
-**Current Version:** `v0.6.0` (GNU GPLv3)  
+**Current Version:** `v1.0.0` (GNU GPLv3)  
 **Last Updated:** 2026-12-11
 
 ---
@@ -124,6 +124,11 @@ Even after `v0.4.0`, several critical gaps remain when using a **live Telegram a
   3. ✅ Rich text entities (`Bold`, `Italic`, `Code`, fenced `Pre` + Copy Code, click-to-reveal `Spoiler`, clickable URLs/mentions/hashtags) & outgoing Markdown parser (**2.1**)
   4. ✅ Infinite scroll-up history pagination (**2.2**), click-to-jump on quoted replies & Pinned Message Banner with highlight flash (**2.3**), Emoji Reactions & Interactive Polls (**2.5**), WebPage Link Preview cards & Media Album mosaic grid (**1.7**, **1.8**)
   5. ✅ Forward Messages, No-Quote / Anonymous Forward (`drop_author`), Multi-Select action bar (**2.4**, **3.4**), per-chat saved Drafts & live Typing Indicators (**2.9**), and Global Deleted & Edited Forensic Feed (**3.5**)
-- **Phase C (`v1.0.0` — Multi-Account, Chat Info, Tray, Proxy & Privacy)** — ⏳ **IN PROGRESS**:
-  1. Multi-account session switcher (**2.7**), right-side Chat Info / Shared Media panel (**2.6**)
-  2. Windows System Tray & native notifications (**4.2**), SOCKS5 proxy (**4.3**), and local passcode encryption + Streamer Mode (**3.6**)
+- **Phase C (`v1.0.0` — Multi-Account, Chat Info, Tray, Proxy & Privacy)** — ✅ **COMPLETED & SHIPPED**:
+  1. ✅ Collapsible right-side Chat Info & Shared Media Panel (`Photos`, `Files`, `Links`, `Deleted`, `Members` + live `GetFullUser`/`GetFullChannel`/`GetParticipants`) (**2.6**)
+  2. ✅ True Multi-Account Switcher with isolated per-account sessions & `redb` archives in Navigation Drawer (**2.7**)
+  3. ✅ Server-synced Custom Chat Folders (`messages.getDialogFilters`) & Forum Supergroup Topics (`messages.getForumTopics`) (**2.8**)
+  4. ✅ SOCKS5 Proxy Settings (`grammers-mtsender/proxy`) in both Login Modal and Settings (**4.3**)
+  5. ✅ Streamer Mode (`Ctrl+Shift+S`) & Local Passcode Lock with `ChaCha20-Poly1305` on-disk session encryption (`Ctrl+L`) (**3.6**)
+  6. ✅ Local Regex Ad / Spam Hider with editable rules & collapsible reveal pills (**3.7**)
+  7. ✅ Windows System Tray (`tray-icon` + minimize-to-tray), native desktop notifications (`notify-rust`), live streaming upload/download progress bars (**1.9**, **4.2**), and custom embedded `.ico` via `winres` (**4.5**)
