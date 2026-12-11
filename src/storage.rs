@@ -361,9 +361,7 @@ mod tests {
             unread_count: 1,
             last_message_preview: "secret".into(),
             last_timestamp: 1000,
-            deleted_count: 0,
-            edited_count: 0,
-            pinned: false,
+            ..Default::default()
         };
         store.upsert_chat(chat).unwrap();
 

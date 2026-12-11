@@ -1,9 +1,13 @@
 [package]
-name = "ayugram-rs"
-version = "0.1.0"
+name = "OnRustGram"
+version = "0.2.0"
 edition = "2024"
-description = "Clean-room Rust desktop Telegram client with Ghost Mode, Anti-Delete, and Edit History."
-publish = false
+license = "GPL-3.0-or-later"
+description = "Clean-room Rust desktop Telegram client with authentic Telegram/AyuGram Night Mode UI, Ghost Mode, Anti-Delete, and Edit History."
+
+[[bin]]
+name = "OnRustGram"
+path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"

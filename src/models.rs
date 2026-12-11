@@ -1,51 +1,7 @@
 use chrono::{DateTime, Local, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AccentTheme {
-    AyuViolet,
-    TelegramSky,
-    GhostEmerald,
-    CrimsonPulse,
-}
-
-impl AccentTheme {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::AyuViolet => "Ayu Violet",
-            Self::TelegramSky => "Telegram Sky",
-            Self::GhostEmerald => "Ghost Emerald",
-            Self::CrimsonPulse => "Crimson Pulse",
-        }
-    }
-
-    pub fn color(self) -> egui::Color32 {
-        match self {
-            Self::AyuViolet => egui::Color32::from_rgb(139, 92, 246),
-            Self::TelegramSky => egui::Color32::from_rgb(56, 189, 248),
-            Self::GhostEmerald => egui::Color32::from_rgb(16, 185, 129),
-            Self::CrimsonPulse => egui::Color32::from_rgb(244, 63, 94),
-        }
-    }
-
-    pub fn bubble_outgoing(self) -> egui::Color32 {
-        match self {
-            Self::AyuViolet => egui::Color32::from_rgb(67, 46, 122),
-            Self::TelegramSky => egui::Color32::from_rgb(27, 79, 114),
-            Self::GhostEmerald => egui::Color32::from_rgb(19, 84, 65),
-            Self::CrimsonPulse => egui::Color32::from_rgb(112, 34, 52),
-        }
-    }
-
-    pub fn all() -> [Self; 4] {
-        [
-            Self::AyuViolet,
-            Self::TelegramSky,
-            Self::GhostEmerald,
-            Self::CrimsonPulse,
-        ]
-    }
-}
+use crate::i18n::UiLanguage;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GhostSettings {
@@ -97,12 +53,17 @@ impl GhostSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
     pub api_id: String,
     pub api_hash: String,
     pub phone: String,
+    pub bio: String,
     pub ghost: GhostSettings,
-    pub accent: AccentTheme,
+    pub night_mode: bool,
+    pub language: UiLanguage,
+    pub default_scale: bool,
+    pub scale_percent: u32,
 }
 
 impl Default for AppConfig {
@@ -111,8 +72,12 @@ impl Default for AppConfig {
             api_id: String::new(),
             api_hash: String::new(),
             phone: String::new(),
+            bio: "OnRustGram — Pure Rust MTProto client".to_string(),
             ghost: GhostSettings::default(),
-            accent: AccentTheme::AyuViolet,
+            night_mode: true,
+            language: UiLanguage::English,
+            default_scale: true,
+            scale_percent: 100,
         }
     }
 }
@@ -125,18 +90,8 @@ pub enum ChatKind {
     SavedMessages,
 }
 
-impl ChatKind {
-    pub fn badge(self) -> &'static str {
-        match self {
-            Self::User => "DM",
-            Self::Group => "GRP",
-            Self::Channel => "CH",
-            Self::SavedMessages => "SAVED",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ChatSummary {
     /// Bot-API-style dialog ID (`grammers_session::types::PeerId::bot_api_dialog_id`).
     pub peer_id: i64,
@@ -146,11 +101,33 @@ pub struct ChatSummary {
     pub title: String,
     pub username: Option<String>,
     pub unread_count: i32,
+    pub last_sender_prefix: Option<String>,
+    pub last_is_outgoing: bool,
     pub last_message_preview: String,
     pub last_timestamp: i64,
     pub deleted_count: usize,
     pub edited_count: usize,
     pub pinned: bool,
+}
+
+impl Default for ChatSummary {
+    fn default() -> Self {
+        Self {
+            peer_id: 0,
+            access_hash: 0,
+            kind: ChatKind::User,
+            title: String::new(),
+            username: None,
+            unread_count: 0,
+            last_sender_prefix: None,
+            last_is_outgoing: false,
+            last_message_preview: String::new(),
+            last_timestamp: 0,
+            deleted_count: 0,
+            edited_count: 0,
+            pinned: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -175,6 +152,26 @@ pub struct StoredMessage {
     pub edit_history: Vec<EditRevision>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ContactEntry {
+    pub peer_id: i64,
+    pub access_hash: i64,
+    pub name: String,
+    pub username: Option<String>,
+    pub status_text: String,
+    pub is_online: bool,
+    pub mutual: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CallLogEntry {
+    pub peer_id: i64,
+    pub name: String,
+    pub when_label: String,
+    pub outgoing: bool,
+    pub missed: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthStage {
     Disconnected,
@@ -188,9 +185,22 @@ pub enum AuthStage {
     Authorized {
         user_name: String,
         username: Option<String>,
+        phone: Option<String>,
         user_id: i64,
+        dc_id: i32,
     },
     DemoMode,
+}
+
+pub fn dc_location_label(dc_id: i32) -> &'static str {
+    match dc_id {
+        1 => "DC1, Miami, US",
+        2 => "DC2, Amsterdam, NL",
+        3 => "DC3, Miami, US",
+        4 => "DC4, Amsterdam, NL",
+        5 => "DC5, Singapore, SG",
+        _ => "DC2, Amsterdam, NL",
+    }
 }
 
 pub fn now_unix() -> i64 {
@@ -209,7 +219,7 @@ pub fn format_time_short(ts: i64) -> String {
     if dt.date_naive() == today {
         dt.format("%H:%M").to_string()
     } else {
-        dt.format("%b %d %H:%M").to_string()
+        dt.format("%d.%m.%Y").to_string()
     }
 }
 

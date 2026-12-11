@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod demo;
+mod i18n;
+mod icons;
 mod models;
 mod session;
 mod storage;
@@ -12,21 +14,21 @@ use std::path::PathBuf;
 use directories::ProjectDirs;
 
 use crate::storage::ArchiveStore;
-use crate::ui::AyuGramApp;
+use crate::ui::OnRustGramApp;
 
 fn resolve_data_dir() -> PathBuf {
-    if let Some(proj) = ProjectDirs::from("com", "ayugramrs", "AyuGramRS") {
+    if let Some(proj) = ProjectDirs::from("org", "onrustgram", "OnRustGram") {
         proj.data_local_dir().to_path_buf()
     } else {
         std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))
-            .join(".ayugram_rs_data")
+            .join(".onrustgram_data")
     }
 }
 
 fn main() -> eframe::Result<()> {
     let data_dir = resolve_data_dir();
-    let db_path = data_dir.join("ayugram_archive.redb");
+    let db_path = data_dir.join("onrustgram_archive.redb");
     let store = ArchiveStore::open(&db_path).expect("failed to initialize local redb archive");
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -36,15 +38,15 @@ fn main() -> eframe::Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("AyuGram RS — Privacy Telegram Client (Rust)")
-            .with_inner_size([1240.0, 780.0])
-            .with_min_inner_size([880.0, 560.0]),
+            .with_title("OnRustGram")
+            .with_inner_size([1280.0, 760.0])
+            .with_min_inner_size([840.0, 540.0]),
         ..Default::default()
     };
 
     eframe::run_native(
-        "AyuGram RS",
+        "OnRustGram",
         native_options,
-        Box::new(move |cc| Ok(Box::new(AyuGramApp::new(cc, runtime, store, data_dir)))),
+        Box::new(move |cc| Ok(Box::new(OnRustGramApp::new(cc, runtime, store, data_dir)))),
     )
 }

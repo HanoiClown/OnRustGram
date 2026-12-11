@@ -8,13 +8,16 @@ use grammers_client::peer::{Dialog, Peer};
 use grammers_client::update::Update;
 use grammers_client::Client;
 use grammers_mtsender::{SenderPool, UpdatesConfiguration};
+use grammers_session::Session;
 use grammers_session::types::{PeerAuth, PeerId, PeerRef};
 use grammers_session::updates::UpdatesLike;
 use grammers_tl_types as tl;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::models::{AuthStage, ChatKind, ChatSummary, GhostSettings, StoredMessage};
+use crate::models::{
+    AuthStage, ChatKind, ChatSummary, ContactEntry, GhostSettings, StoredMessage,
+};
 use crate::session::FileSession;
 use crate::storage::ArchiveStore;
 
@@ -32,6 +35,7 @@ pub enum BackendCommand {
         password: String,
     },
     LoadDialogs,
+    LoadContacts,
     LoadMessages {
         chat: ChatSummary,
     },
@@ -43,6 +47,7 @@ pub enum BackendCommand {
     MarkAsRead {
         chat: ChatSummary,
     },
+    MarkAllRead,
     UpdateGhostSettings(GhostSettings),
     SignOut,
     Disconnect,
@@ -54,6 +59,7 @@ pub enum BackendEvent {
     Status(String),
     Error(String),
     DialogsUpdated(Vec<ChatSummary>),
+    ContactsUpdated(Vec<ContactEntry>),
     MessagesUpdated {
         chat_id: i64,
         messages: Vec<StoredMessage>,
@@ -191,7 +197,7 @@ pub fn spawn_telegram_backend(
                                 runner_task.abort();
                                 emit(BackendEvent::AuthChanged(AuthStage::Disconnected));
                                 emit(BackendEvent::Error(
-                                    "Enter your phone number (with country code, e.g. +1...) to request a Telegram login code.".into(),
+                                    "Enter your phone number (with country code, e.g. +1...) to request a login code.".into(),
                                 ));
                                 continue;
                             }
@@ -330,6 +336,13 @@ pub fn spawn_telegram_backend(
                     load_and_emit_dialogs(&conn.client, &store, &evt_tx, &repaint_ctx).await;
                 }
 
+                BackendCommand::LoadContacts => {
+                    let Some(conn) = active.as_ref() else {
+                        continue;
+                    };
+                    load_and_emit_contacts(&conn.client, &evt_tx, &repaint_ctx).await;
+                }
+
                 BackendCommand::LoadMessages { chat } => {
                     let Some(conn) = active.as_ref() else {
                         continue;
@@ -364,13 +377,8 @@ pub fn spawn_telegram_backend(
                         }
                         emit_stats(&store, &evt_tx, &repaint_ctx);
                         emit(BackendEvent::Status(format!(
-                            "Synced {fetched} messages for {} (Ghost Read-Suppress: {}).",
-                            chat.title,
-                            if ghost.suppress_read_receipts() {
-                                "ON"
-                            } else {
-                                "OFF"
-                            }
+                            "Synced {fetched} messages for {}.",
+                            chat.title
                         )));
                     }
                 }
@@ -433,7 +441,7 @@ pub fn spawn_telegram_backend(
                                     emit(BackendEvent::DialogsUpdated(chats));
                                 }
                                 emit(BackendEvent::Status(format!(
-                                    "Explicitly marked '{}' as read on Telegram.",
+                                    "Marked '{}' as read on Telegram.",
                                     chat.title
                                 )));
                             }
@@ -443,6 +451,29 @@ pub fn spawn_telegram_backend(
                                 )));
                             }
                         }
+                    }
+                }
+
+                BackendCommand::MarkAllRead => {
+                    let Some(conn) = active.as_ref() else {
+                        continue;
+                    };
+                    if let Ok(chats) = store.list_chats() {
+                        let mut count = 0usize;
+                        for chat in chats.into_iter().filter(|c| c.unread_count > 0) {
+                            if let Some(peer_ref) = peer_ref_from_summary(&chat) {
+                                if conn.client.mark_as_read(peer_ref).await.is_ok() {
+                                    let _ = store.clear_unread(chat.peer_id);
+                                    count += 1;
+                                }
+                            }
+                        }
+                        if let Ok(updated) = store.list_chats() {
+                            emit(BackendEvent::DialogsUpdated(updated));
+                        }
+                        emit(BackendEvent::Status(format!(
+                            "Marked {count} unread chat(s) as read on server."
+                        )));
                     }
                 }
             }
@@ -459,21 +490,43 @@ async fn finish_authorization(
     evt_tx: &mpsc::UnboundedSender<BackendEvent>,
     repaint_ctx: &egui::Context,
 ) {
+    let dc_id = conn.session.home_dc_id().unwrap_or(2);
     let me_result = conn.client.get_me().await;
-    let (user_name, username, user_id) = match me_result {
+    let (user_name, username, phone, user_id) = match me_result {
         Ok(me) => {
             let name = me.full_name();
             let uname = me.username().map(ToString::to_string);
+            let phone = match &me.raw {
+                tl::enums::User::User(u) => u.phone.clone().map(|p| {
+                    if p.starts_with('+') {
+                        p
+                    } else {
+                        format!("+{p}")
+                    }
+                }),
+                _ => None,
+            };
             let uid = me.id().bot_api_dialog_id().unwrap_or(0);
-            (if name.is_empty() { "Telegram User".into() } else { name }, uname, uid)
+            (
+                if name.is_empty() {
+                    "Telegram User".into()
+                } else {
+                    name
+                },
+                uname,
+                phone,
+                uid,
+            )
         }
-        Err(_) => ("Telegram User".into(), None, 0),
+        Err(_) => ("Telegram User".into(), None, None, 0),
     };
 
     let _ = evt_tx.send(BackendEvent::AuthChanged(AuthStage::Authorized {
         user_name: user_name.clone(),
         username,
+        phone,
         user_id,
+        dc_id,
     }));
     repaint_ctx.request_repaint();
 
@@ -485,8 +538,8 @@ async fn finish_authorization(
         let _ = enforce_offline(&conn.client).await;
     }
 
-    // Load initial dialogs first so peer hashes are cached in FileSession before streaming updates.
     load_and_emit_dialogs(&conn.client, store, evt_tx, repaint_ctx).await;
+    load_and_emit_contacts(&conn.client, evt_tx, repaint_ctx).await;
 
     if let Some(updates_rx) = conn.updates_rx.take() {
         let client = conn.client.clone();
@@ -526,7 +579,7 @@ async fn finish_authorization(
                     }
                     Err(err) => {
                         let _ = evt_tx.send(BackendEvent::Status(format!(
-                            "Update stream reconnecting after: {err}"
+                            "Update stream reconnecting: {err}"
                         )));
                         repaint_ctx.request_repaint();
                         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -637,7 +690,7 @@ async fn load_and_emit_dialogs(
     evt_tx: &mpsc::UnboundedSender<BackendEvent>,
     repaint_ctx: &egui::Context,
 ) {
-    let mut iter = client.iter_dialogs().limit(60);
+    let mut iter = client.iter_dialogs().limit(80);
     while let Ok(Some(dialog)) = iter.next().await {
         if let Some(summary) = dialog_to_summary(&dialog) {
             let _ = store.upsert_chat(summary.clone());
@@ -651,6 +704,60 @@ async fn load_and_emit_dialogs(
         let _ = evt_tx.send(BackendEvent::DialogsUpdated(chats));
     }
     emit_stats(store, evt_tx, repaint_ctx);
+}
+
+async fn load_and_emit_contacts(
+    client: &Client,
+    evt_tx: &mpsc::UnboundedSender<BackendEvent>,
+    repaint_ctx: &egui::Context,
+) {
+    let Ok(tl::enums::contacts::Contacts::Contacts(res)) = client
+        .invoke(&tl::functions::contacts::GetContacts { hash: 0 })
+        .await
+    else {
+        return;
+    };
+
+    let mut contacts = Vec::new();
+    for user_enum in res.users {
+        if let tl::enums::User::User(u) = user_enum {
+            let mut name = u.first_name.clone().unwrap_or_default();
+            if let Some(last) = u.last_name.as_deref() {
+                if !last.is_empty() {
+                    if !name.is_empty() {
+                        name.push(' ');
+                    }
+                    name.push_str(last);
+                }
+            }
+            if name.is_empty() {
+                name = format!("User {}", u.id);
+            }
+            let (status_text, is_online) = match u.status {
+                Some(tl::enums::UserStatus::Online(_)) => ("online".to_string(), true),
+                Some(tl::enums::UserStatus::Recently(_)) => ("last seen recently".to_string(), false),
+                Some(tl::enums::UserStatus::LastWeek(_)) => ("last seen within a week".to_string(), false),
+                Some(tl::enums::UserStatus::LastMonth(_)) => ("last seen within a month".to_string(), false),
+                Some(tl::enums::UserStatus::Offline(o)) => (
+                    format!("last seen {}", crate::models::format_time_short(o.was_online as i64)),
+                    false,
+                ),
+                _ => ("last seen a long time ago".to_string(), false),
+            };
+            contacts.push(ContactEntry {
+                peer_id: u.id,
+                access_hash: u.access_hash.unwrap_or(0),
+                name,
+                username: u.username,
+                status_text,
+                is_online,
+                mutual: u.mutual_contact,
+            });
+        }
+    }
+    contacts.sort_by(|a, b| b.is_online.cmp(&a.is_online).then_with(|| a.name.cmp(&b.name)));
+    let _ = evt_tx.send(BackendEvent::ContactsUpdated(contacts));
+    repaint_ctx.request_repaint();
 }
 
 async fn enforce_offline(client: &Client) -> Result<(), grammers_mtsender::InvocationError> {
@@ -723,17 +830,29 @@ fn dialog_to_summary(dialog: &Dialog) -> Option<ChatSummary> {
         _ => (0, false),
     };
 
-    let (last_message_preview, last_timestamp) = match dialog.last_message.as_ref() {
-        Some(m) => {
-            let preview = if !m.text().is_empty() {
-                m.text().to_string()
-            } else {
-                media_label(m).unwrap_or_else(|| "[Message]".to_string())
-            };
-            (preview, m.date().as_second())
-        }
-        None => (String::new(), 0),
-    };
+    let (last_message_preview, last_timestamp, last_sender_prefix, last_is_outgoing) =
+        match dialog.last_message.as_ref() {
+            Some(m) => {
+                let preview = if !m.text().is_empty() {
+                    m.text().to_string()
+                } else {
+                    media_label(m).unwrap_or_else(|| "[Message]".to_string())
+                };
+                let prefix = if m.outgoing() {
+                    if kind == ChatKind::Group {
+                        Some("You".to_string())
+                    } else {
+                        None
+                    }
+                } else if kind == ChatKind::Group {
+                    m.sender().and_then(|p| p.name().map(ToString::to_string))
+                } else {
+                    None
+                };
+                (preview, m.date().as_second(), prefix, m.outgoing())
+            }
+            None => (String::new(), 0, None, false),
+        };
 
     Some(ChatSummary {
         peer_id,
@@ -742,6 +861,8 @@ fn dialog_to_summary(dialog: &Dialog) -> Option<ChatSummary> {
         title,
         username,
         unread_count,
+        last_sender_prefix,
+        last_is_outgoing,
         last_message_preview,
         last_timestamp,
         deleted_count: 0,
