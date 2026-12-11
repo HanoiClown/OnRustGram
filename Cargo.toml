@@ -1,0 +1,34 @@
+[package]
+name = "ayugram-rs"
+version = "0.1.0"
+edition = "2024"
+description = "Clean-room Rust desktop Telegram client with Ghost Mode, Anti-Delete, and Edit History."
+publish = false
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+directories = "6"
+eframe = { version = "0.38", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "links",
+    "system_fonts",
+] }
+egui = "0.38"
+grammers-client = "0.12"
+grammers-mtsender = "0.12"
+grammers-session = { version = "0.12", default-features = false, features = ["serde"] }
+grammers-tl-types = "0.12"
+redb = "5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

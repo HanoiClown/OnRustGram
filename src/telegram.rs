@@ -1,0 +1,810 @@
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+
+use grammers_client::client::{LoginToken, PasswordToken, SignInError};
+use grammers_client::media::Media;
+use grammers_client::message::{InputMessage, Message};
+use grammers_client::peer::{Dialog, Peer};
+use grammers_client::update::Update;
+use grammers_client::Client;
+use grammers_mtsender::{SenderPool, UpdatesConfiguration};
+use grammers_session::types::{PeerAuth, PeerId, PeerRef};
+use grammers_session::updates::UpdatesLike;
+use grammers_tl_types as tl;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+use crate::models::{AuthStage, ChatKind, ChatSummary, GhostSettings, StoredMessage};
+use crate::session::FileSession;
+use crate::storage::ArchiveStore;
+
+#[derive(Debug)]
+pub enum BackendCommand {
+    Connect {
+        api_id: i32,
+        api_hash: String,
+        phone: String,
+    },
+    SubmitCode {
+        code: String,
+    },
+    SubmitPassword {
+        password: String,
+    },
+    LoadDialogs,
+    LoadMessages {
+        chat: ChatSummary,
+    },
+    SendMessage {
+        chat: ChatSummary,
+        text: String,
+        reply_to: Option<i32>,
+    },
+    MarkAsRead {
+        chat: ChatSummary,
+    },
+    UpdateGhostSettings(GhostSettings),
+    SignOut,
+    Disconnect,
+}
+
+#[derive(Debug, Clone)]
+pub enum BackendEvent {
+    AuthChanged(AuthStage),
+    Status(String),
+    Error(String),
+    DialogsUpdated(Vec<ChatSummary>),
+    MessagesUpdated {
+        chat_id: i64,
+        messages: Vec<StoredMessage>,
+    },
+    ArchiveStats {
+        total: usize,
+        deleted: usize,
+        edited: usize,
+    },
+}
+
+struct ActiveConnection {
+    client: Client,
+    session: Arc<FileSession>,
+    runner_task: JoinHandle<()>,
+    updates_task: Option<JoinHandle<()>>,
+    updates_rx: Option<mpsc::Receiver<UpdatesLike>>,
+    login_token: Option<LoginToken>,
+    password_token: Option<PasswordToken>,
+}
+
+impl ActiveConnection {
+    fn shutdown(mut self) {
+        if let Some(t) = self.updates_task.take() {
+            t.abort();
+        }
+        self.client.disconnect();
+        self.runner_task.abort();
+    }
+}
+
+pub fn spawn_telegram_backend(
+    runtime: &tokio::runtime::Runtime,
+    store: ArchiveStore,
+    session_path: PathBuf,
+    initial_ghost: GhostSettings,
+    repaint_ctx: egui::Context,
+) -> (
+    mpsc::UnboundedSender<BackendCommand>,
+    mpsc::UnboundedReceiver<BackendEvent>,
+) {
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<BackendCommand>();
+    let (evt_tx, evt_rx) = mpsc::unbounded_channel::<BackendEvent>();
+    let ghost_state = Arc::new(RwLock::new(initial_ghost));
+
+    let emit = {
+        let evt_tx = evt_tx.clone();
+        let repaint_ctx = repaint_ctx.clone();
+        move |event: BackendEvent| {
+            let _ = evt_tx.send(event);
+            repaint_ctx.request_repaint();
+        }
+    };
+
+    runtime.spawn(async move {
+        let mut active: Option<ActiveConnection> = None;
+
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                BackendCommand::UpdateGhostSettings(new_ghost) => {
+                    if let Ok(mut guard) = ghost_state.write() {
+                        *guard = new_ghost.clone();
+                    }
+                    if new_ghost.enforce_offline() {
+                        if let Some(conn) = active.as_ref() {
+                            let _ = enforce_offline(&conn.client).await;
+                        }
+                    }
+                }
+
+                BackendCommand::Disconnect => {
+                    if let Some(conn) = active.take() {
+                        conn.shutdown();
+                    }
+                    emit(BackendEvent::AuthChanged(AuthStage::Disconnected));
+                    emit(BackendEvent::Status("Disconnected from Telegram.".into()));
+                }
+
+                BackendCommand::SignOut => {
+                    if let Some(conn) = active.take() {
+                        let _ = conn.client.sign_out().await;
+                        let _ = conn.session.clear();
+                        conn.shutdown();
+                    } else {
+                        let sess = FileSession::load_or_create(&session_path);
+                        let _ = sess.clear();
+                    }
+                    emit(BackendEvent::AuthChanged(AuthStage::Disconnected));
+                    emit(BackendEvent::Status(
+                        "Signed out and cleared local MTProto session.".into(),
+                    ));
+                }
+
+                BackendCommand::Connect {
+                    api_id,
+                    api_hash,
+                    phone,
+                } => {
+                    if let Some(prev) = active.take() {
+                        prev.shutdown();
+                    }
+                    emit(BackendEvent::AuthChanged(AuthStage::Connecting(
+                        "Connecting to Telegram MTProto datacenters...".into(),
+                    )));
+
+                    let session = Arc::new(FileSession::load_or_create(&session_path));
+                    let pool = SenderPool::new(Arc::clone(&session), api_id);
+                    let client = Client::new(pool.handle);
+                    let updates_rx = pool.updates;
+                    let runner_task = tokio::spawn(pool.runner.run());
+
+                    match client.is_authorized().await {
+                        Ok(true) => {
+                            let mut conn = ActiveConnection {
+                                client: client.clone(),
+                                session,
+                                runner_task,
+                                updates_task: None,
+                                updates_rx: Some(updates_rx),
+                                login_token: None,
+                                password_token: None,
+                            };
+                            finish_authorization(
+                                &mut conn,
+                                &store,
+                                &ghost_state,
+                                &evt_tx,
+                                &repaint_ctx,
+                            )
+                            .await;
+                            active = Some(conn);
+                        }
+                        Ok(false) => {
+                            if phone.trim().is_empty() {
+                                runner_task.abort();
+                                emit(BackendEvent::AuthChanged(AuthStage::Disconnected));
+                                emit(BackendEvent::Error(
+                                    "Enter your phone number (with country code, e.g. +1...) to request a Telegram login code.".into(),
+                                ));
+                                continue;
+                            }
+                            emit(BackendEvent::Status(format!(
+                                "Requesting Telegram login code for {}...",
+                                phone.trim()
+                            )));
+                            match client
+                                .request_login_code(phone.trim(), api_hash.trim())
+                                .await
+                            {
+                                Ok(token) => {
+                                    active = Some(ActiveConnection {
+                                        client,
+                                        session,
+                                        runner_task,
+                                        updates_task: None,
+                                        updates_rx: Some(updates_rx),
+                                        login_token: Some(token),
+                                        password_token: None,
+                                    });
+                                    emit(BackendEvent::AuthChanged(AuthStage::AwaitingCode {
+                                        phone: phone.trim().to_string(),
+                                    }));
+                                    emit(BackendEvent::Status(
+                                        "Login code sent! Check your Telegram app or SMS.".into(),
+                                    ));
+                                }
+                                Err(err) => {
+                                    runner_task.abort();
+                                    emit(BackendEvent::AuthChanged(AuthStage::Disconnected));
+                                    emit(BackendEvent::Error(format!(
+                                        "Failed to send login code: {err}"
+                                    )));
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            runner_task.abort();
+                            emit(BackendEvent::AuthChanged(AuthStage::Disconnected));
+                            emit(BackendEvent::Error(format!(
+                                "Telegram connection failed: {err}"
+                            )));
+                        }
+                    }
+                }
+
+                BackendCommand::SubmitCode { code } => {
+                    let Some(conn) = active.as_mut() else {
+                        emit(BackendEvent::Error("Not connected to Telegram.".into()));
+                        continue;
+                    };
+                    let Some(token) = conn.login_token.as_ref() else {
+                        emit(BackendEvent::Error(
+                            "No pending login code request. Click Connect again.".into(),
+                        ));
+                        continue;
+                    };
+
+                    emit(BackendEvent::Status("Verifying login code...".into()));
+                    match conn.client.sign_in(token, code.trim()).await {
+                        Ok(_user) => {
+                            conn.login_token = None;
+                            finish_authorization(
+                                conn,
+                                &store,
+                                &ghost_state,
+                                &evt_tx,
+                                &repaint_ctx,
+                            )
+                            .await;
+                        }
+                        Err(SignInError::PasswordRequired(pw_token)) => {
+                            let hint = pw_token.hint().unwrap_or("").to_string();
+                            conn.password_token = Some(pw_token);
+                            emit(BackendEvent::AuthChanged(AuthStage::AwaitingPassword {
+                                hint,
+                            }));
+                            emit(BackendEvent::Status(
+                                "Two-factor authentication password required.".into(),
+                            ));
+                        }
+                        Err(SignInError::InvalidCode) => {
+                            emit(BackendEvent::Error(
+                                "Invalid login code. Please check and try again.".into(),
+                            ));
+                        }
+                        Err(err) => {
+                            emit(BackendEvent::Error(format!("Sign-in failed: {err}")));
+                        }
+                    }
+                }
+
+                BackendCommand::SubmitPassword { password } => {
+                    let Some(conn) = active.as_mut() else {
+                        emit(BackendEvent::Error("Not connected to Telegram.".into()));
+                        continue;
+                    };
+                    let Some(pw_token) = conn.password_token.take() else {
+                        emit(BackendEvent::Error("No pending 2FA challenge.".into()));
+                        continue;
+                    };
+
+                    emit(BackendEvent::Status("Checking 2FA password...".into()));
+                    match conn
+                        .client
+                        .check_password(pw_token, password.as_bytes())
+                        .await
+                    {
+                        Ok(_user) => {
+                            finish_authorization(
+                                conn,
+                                &store,
+                                &ghost_state,
+                                &evt_tx,
+                                &repaint_ctx,
+                            )
+                            .await;
+                        }
+                        Err(SignInError::InvalidPassword(retry_token)) => {
+                            conn.password_token = Some(retry_token);
+                            emit(BackendEvent::Error(
+                                "Incorrect 2FA password. Please try again.".into(),
+                            ));
+                        }
+                        Err(err) => {
+                            emit(BackendEvent::Error(format!("2FA check failed: {err}")));
+                        }
+                    }
+                }
+
+                BackendCommand::LoadDialogs => {
+                    let Some(conn) = active.as_ref() else {
+                        continue;
+                    };
+                    load_and_emit_dialogs(&conn.client, &store, &evt_tx, &repaint_ctx).await;
+                }
+
+                BackendCommand::LoadMessages { chat } => {
+                    let Some(conn) = active.as_ref() else {
+                        continue;
+                    };
+                    let ghost = ghost_state
+                        .read()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
+                    if let Some(peer_ref) = peer_ref_from_summary(&chat) {
+                        let mut iter = conn.client.iter_messages(peer_ref).limit(60);
+                        let mut fetched = 0usize;
+                        while let Ok(Some(msg)) = iter.next().await {
+                            let stored = message_to_stored(&msg, chat.peer_id);
+                            let _ = store.upsert_message(stored, ghost.save_edit_history);
+                            fetched += 1;
+                        }
+                        if !ghost.suppress_read_receipts() {
+                            let _ = conn.client.mark_as_read(peer_ref).await;
+                            let _ = store.clear_unread(chat.peer_id);
+                        }
+                        if ghost.enforce_offline() {
+                            let _ = enforce_offline(&conn.client).await;
+                        }
+                        if let Ok(messages) = store.get_messages(chat.peer_id) {
+                            emit(BackendEvent::MessagesUpdated {
+                                chat_id: chat.peer_id,
+                                messages,
+                            });
+                        }
+                        if let Ok(chats) = store.list_chats() {
+                            emit(BackendEvent::DialogsUpdated(chats));
+                        }
+                        emit_stats(&store, &evt_tx, &repaint_ctx);
+                        emit(BackendEvent::Status(format!(
+                            "Synced {fetched} messages for {} (Ghost Read-Suppress: {}).",
+                            chat.title,
+                            if ghost.suppress_read_receipts() {
+                                "ON"
+                            } else {
+                                "OFF"
+                            }
+                        )));
+                    }
+                }
+
+                BackendCommand::SendMessage {
+                    chat,
+                    text,
+                    reply_to,
+                } => {
+                    let Some(conn) = active.as_ref() else {
+                        continue;
+                    };
+                    let ghost = ghost_state
+                        .read()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
+                    let Some(peer_ref) = peer_ref_from_summary(&chat) else {
+                        emit(BackendEvent::Error("Invalid peer ID for chat.".into()));
+                        continue;
+                    };
+                    let mut input = InputMessage::new().text(text);
+                    if let Some(reply_id) = reply_to {
+                        input = input.reply_to(Some(reply_id));
+                    }
+                    match conn.client.send_message(peer_ref, input).await {
+                        Ok(sent) => {
+                            let stored = message_to_stored(&sent, chat.peer_id);
+                            let _ = store.upsert_message(stored, ghost.save_edit_history);
+                            if ghost.enforce_offline() {
+                                let _ = enforce_offline(&conn.client).await;
+                            }
+                            if let Ok(messages) = store.get_messages(chat.peer_id) {
+                                emit(BackendEvent::MessagesUpdated {
+                                    chat_id: chat.peer_id,
+                                    messages,
+                                });
+                            }
+                            if let Ok(chats) = store.list_chats() {
+                                emit(BackendEvent::DialogsUpdated(chats));
+                            }
+                            emit_stats(&store, &evt_tx, &repaint_ctx);
+                        }
+                        Err(err) => {
+                            emit(BackendEvent::Error(format!(
+                                "Failed to send message: {err}"
+                            )));
+                        }
+                    }
+                }
+
+                BackendCommand::MarkAsRead { chat } => {
+                    let Some(conn) = active.as_ref() else {
+                        continue;
+                    };
+                    if let Some(peer_ref) = peer_ref_from_summary(&chat) {
+                        match conn.client.mark_as_read(peer_ref).await {
+                            Ok(()) => {
+                                let _ = store.clear_unread(chat.peer_id);
+                                if let Ok(chats) = store.list_chats() {
+                                    emit(BackendEvent::DialogsUpdated(chats));
+                                }
+                                emit(BackendEvent::Status(format!(
+                                    "Explicitly marked '{}' as read on Telegram.",
+                                    chat.title
+                                )));
+                            }
+                            Err(err) => {
+                                emit(BackendEvent::Error(format!(
+                                    "Failed to mark chat read: {err}"
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    (cmd_tx, evt_rx)
+}
+
+async fn finish_authorization(
+    conn: &mut ActiveConnection,
+    store: &ArchiveStore,
+    ghost_state: &Arc<RwLock<GhostSettings>>,
+    evt_tx: &mpsc::UnboundedSender<BackendEvent>,
+    repaint_ctx: &egui::Context,
+) {
+    let me_result = conn.client.get_me().await;
+    let (user_name, username, user_id) = match me_result {
+        Ok(me) => {
+            let name = me.full_name();
+            let uname = me.username().map(ToString::to_string);
+            let uid = me.id().bot_api_dialog_id().unwrap_or(0);
+            (if name.is_empty() { "Telegram User".into() } else { name }, uname, uid)
+        }
+        Err(_) => ("Telegram User".into(), None, 0),
+    };
+
+    let _ = evt_tx.send(BackendEvent::AuthChanged(AuthStage::Authorized {
+        user_name: user_name.clone(),
+        username,
+        user_id,
+    }));
+    repaint_ctx.request_repaint();
+
+    let ghost = ghost_state
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    if ghost.enforce_offline() {
+        let _ = enforce_offline(&conn.client).await;
+    }
+
+    // Load initial dialogs first so peer hashes are cached in FileSession before streaming updates.
+    load_and_emit_dialogs(&conn.client, store, evt_tx, repaint_ctx).await;
+
+    if let Some(updates_rx) = conn.updates_rx.take() {
+        let client = conn.client.clone();
+        let store = store.clone();
+        let ghost_state = Arc::clone(ghost_state);
+        let evt_tx = evt_tx.clone();
+        let repaint_ctx = repaint_ctx.clone();
+
+        conn.updates_task = Some(tokio::spawn(async move {
+            let config = UpdatesConfiguration {
+                catch_up: true,
+                ..Default::default()
+            };
+            let mut stream = match client.stream_updates(updates_rx, config).await {
+                Ok(s) => s,
+                Err(err) => {
+                    let _ = evt_tx.send(BackendEvent::Error(format!(
+                        "Live updates stream failed: {err}"
+                    )));
+                    repaint_ctx.request_repaint();
+                    return;
+                }
+            };
+
+            loop {
+                match stream.next().await {
+                    Ok(update) => {
+                        handle_live_update(
+                            &client,
+                            update,
+                            &store,
+                            &ghost_state,
+                            &evt_tx,
+                            &repaint_ctx,
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx.send(BackendEvent::Status(format!(
+                            "Update stream reconnecting after: {err}"
+                        )));
+                        repaint_ctx.request_repaint();
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    }
+                }
+            }
+        }));
+    }
+
+    let _ = evt_tx.send(BackendEvent::Status(format!(
+        "Signed in as {user_name}. Ghost Mode & Anti-Delete active."
+    )));
+    repaint_ctx.request_repaint();
+}
+
+async fn handle_live_update(
+    client: &Client,
+    update: Update,
+    store: &ArchiveStore,
+    ghost_state: &Arc<RwLock<GhostSettings>>,
+    evt_tx: &mpsc::UnboundedSender<BackendEvent>,
+    repaint_ctx: &egui::Context,
+) {
+    let ghost = ghost_state
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
+    match update {
+        Update::NewMessage(msg) => {
+            let chat_id = msg.peer_id().bot_api_dialog_id().unwrap_or(0);
+            if chat_id == 0 {
+                return;
+            }
+            let stored = message_to_stored(&msg, chat_id);
+            let _ = store.upsert_message(stored, ghost.save_edit_history);
+
+            if let Ok(messages) = store.get_messages(chat_id) {
+                let _ = evt_tx.send(BackendEvent::MessagesUpdated { chat_id, messages });
+            }
+            if let Ok(chats) = store.list_chats() {
+                let _ = evt_tx.send(BackendEvent::DialogsUpdated(chats));
+            }
+            emit_stats(store, evt_tx, repaint_ctx);
+
+            if ghost.enforce_offline() {
+                let _ = enforce_offline(client).await;
+            }
+        }
+
+        Update::MessageEdited(msg) => {
+            let chat_id = msg.peer_id().bot_api_dialog_id().unwrap_or(0);
+            if chat_id == 0 {
+                return;
+            }
+            let stored = message_to_stored(&msg, chat_id);
+            if let Ok((_, recorded_edit)) = store.upsert_message(stored, ghost.save_edit_history) {
+                if recorded_edit {
+                    let _ = evt_tx.send(BackendEvent::Status(format!(
+                        "Captured edit revision for message #{} in chat {chat_id}.",
+                        msg.id()
+                    )));
+                }
+            }
+            if let Ok(messages) = store.get_messages(chat_id) {
+                let _ = evt_tx.send(BackendEvent::MessagesUpdated { chat_id, messages });
+            }
+            if let Ok(chats) = store.list_chats() {
+                let _ = evt_tx.send(BackendEvent::DialogsUpdated(chats));
+            }
+            emit_stats(store, evt_tx, repaint_ctx);
+        }
+
+        Update::MessageDeleted(deletion) => {
+            let channel_peer_id = deletion
+                .channel_id()
+                .and_then(PeerId::channel)
+                .and_then(PeerId::bot_api_dialog_id);
+            let ids = deletion.messages();
+            if let Ok(affected_chats) =
+                store.mark_messages_deleted(channel_peer_id, ids, ghost.save_deleted_messages)
+            {
+                if !affected_chats.is_empty() && ghost.save_deleted_messages {
+                    let _ = evt_tx.send(BackendEvent::Status(format!(
+                        "Anti-Delete preserved {} deleted message(s) locally!",
+                        ids.len()
+                    )));
+                }
+                for chat_id in affected_chats {
+                    if let Ok(messages) = store.get_messages(chat_id) {
+                        let _ = evt_tx.send(BackendEvent::MessagesUpdated { chat_id, messages });
+                    }
+                }
+                if let Ok(chats) = store.list_chats() {
+                    let _ = evt_tx.send(BackendEvent::DialogsUpdated(chats));
+                }
+                emit_stats(store, evt_tx, repaint_ctx);
+            }
+        }
+
+        _ => {}
+    }
+}
+
+async fn load_and_emit_dialogs(
+    client: &Client,
+    store: &ArchiveStore,
+    evt_tx: &mpsc::UnboundedSender<BackendEvent>,
+    repaint_ctx: &egui::Context,
+) {
+    let mut iter = client.iter_dialogs().limit(60);
+    while let Ok(Some(dialog)) = iter.next().await {
+        if let Some(summary) = dialog_to_summary(&dialog) {
+            let _ = store.upsert_chat(summary.clone());
+            if let Some(last) = dialog.last_message.as_ref() {
+                let stored = message_to_stored(last, summary.peer_id);
+                let _ = store.upsert_message(stored, true);
+            }
+        }
+    }
+    if let Ok(chats) = store.list_chats() {
+        let _ = evt_tx.send(BackendEvent::DialogsUpdated(chats));
+    }
+    emit_stats(store, evt_tx, repaint_ctx);
+}
+
+async fn enforce_offline(client: &Client) -> Result<(), grammers_mtsender::InvocationError> {
+    let _ = client
+        .invoke(&tl::functions::account::UpdateStatus { offline: true })
+        .await?;
+    Ok(())
+}
+
+fn emit_stats(
+    store: &ArchiveStore,
+    evt_tx: &mpsc::UnboundedSender<BackendEvent>,
+    repaint_ctx: &egui::Context,
+) {
+    if let Ok((total, deleted, edited)) = store.stats() {
+        let _ = evt_tx.send(BackendEvent::ArchiveStats {
+            total,
+            deleted,
+            edited,
+        });
+    }
+    repaint_ctx.request_repaint();
+}
+
+fn peer_ref_from_summary(chat: &ChatSummary) -> Option<PeerRef> {
+    let id = PeerId::from_bot_api_dialog_id(chat.peer_id)?;
+    Some(PeerRef {
+        id,
+        auth: PeerAuth::from_hash(chat.access_hash),
+    })
+}
+
+fn dialog_to_summary(dialog: &Dialog) -> Option<ChatSummary> {
+    let peer = dialog.peer();
+    let peer_ref = dialog.peer_ref();
+    let peer_id = peer_ref.id.bot_api_dialog_id()?;
+
+    let (kind, title, username) = match peer {
+        Peer::User(u) => {
+            let full = u.full_name();
+            let kind = if u.is_self() {
+                ChatKind::SavedMessages
+            } else {
+                ChatKind::User
+            };
+            let title = if u.is_self() {
+                "Saved Messages".to_string()
+            } else if full.is_empty() {
+                format!("User {}", peer_id)
+            } else {
+                full
+            };
+            (kind, title, u.username().map(ToString::to_string))
+        }
+        Peer::Group(g) => (
+            ChatKind::Group,
+            g.title().unwrap_or("Group").to_string(),
+            g.username().map(ToString::to_string),
+        ),
+        Peer::Channel(c) => (
+            ChatKind::Channel,
+            c.title().to_string(),
+            c.username().map(ToString::to_string),
+        ),
+        Peer::Community(c) => (ChatKind::Channel, c.title().to_string(), None),
+    };
+
+    let (unread_count, pinned) = match &dialog.raw {
+        tl::enums::Dialog::Dialog(d) => (d.unread_count, d.pinned),
+        _ => (0, false),
+    };
+
+    let (last_message_preview, last_timestamp) = match dialog.last_message.as_ref() {
+        Some(m) => {
+            let preview = if !m.text().is_empty() {
+                m.text().to_string()
+            } else {
+                media_label(m).unwrap_or_else(|| "[Message]".to_string())
+            };
+            (preview, m.date().as_second())
+        }
+        None => (String::new(), 0),
+    };
+
+    Some(ChatSummary {
+        peer_id,
+        access_hash: peer_ref.auth.hash(),
+        kind,
+        title,
+        username,
+        unread_count,
+        last_message_preview,
+        last_timestamp,
+        deleted_count: 0,
+        edited_count: 0,
+        pinned,
+    })
+}
+
+fn message_to_stored(msg: &Message, chat_id: i64) -> StoredMessage {
+    let sender_name = if msg.outgoing() {
+        "You".to_string()
+    } else if let Some(sender) = msg.sender() {
+        match sender {
+            Peer::User(u) => {
+                let n = u.full_name();
+                if n.is_empty() {
+                    format!("User {}", u.id())
+                } else {
+                    n
+                }
+            }
+            Peer::Group(g) => g.title().unwrap_or("Group").to_string(),
+            Peer::Channel(c) => c.title().to_string(),
+            Peer::Community(c) => c.title().to_string(),
+        }
+    } else {
+        "Unknown".to_string()
+    };
+
+    let reply_to_msg_id = msg.reply_header().and_then(|hdr| match hdr {
+        tl::enums::MessageReplyHeader::Header(h) => h.reply_to_msg_id,
+        tl::enums::MessageReplyHeader::MessageReplyStoryHeader(_) => None,
+    });
+
+    StoredMessage {
+        chat_id,
+        msg_id: msg.id(),
+        sender_name,
+        sender_id: msg.sender_id().and_then(PeerId::bot_api_dialog_id),
+        text: msg.text().to_string(),
+        media_badge: media_label(msg),
+        timestamp: msg.date().as_second(),
+        is_outgoing: msg.outgoing(),
+        reply_to_msg_id,
+        is_deleted: false,
+        deleted_at: None,
+        edit_history: Vec::new(),
+    }
+}
+
+fn media_label(msg: &Message) -> Option<String> {
+    let media = msg.media()?;
+    let label = match media {
+        Media::Photo(_) => "[Photo]",
+        Media::Document(_) => "[Document / Media]",
+        Media::Sticker(_) => "[Sticker]",
+        Media::Contact(_) => "[Contact]",
+        Media::Poll(_) => "[Poll]",
+        Media::Geo(_) | Media::GeoLive(_) => "[Location]",
+        Media::Dice(_) => "[Dice]",
+        Media::Venue(_) => "[Venue]",
+        Media::WebPage(_) => "[Link Preview]",
+        _ => "[Attachment]",
+    };
+    Some(label.to_string())
+}

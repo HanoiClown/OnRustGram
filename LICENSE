@@ -1,0 +1,32 @@
+PROPRIETARY SOFTWARE LICENSE — ALL RIGHTS RESERVED
+
+Copyright (c) 2026 AyuGram RS Author. All Rights Reserved.
+
+NOTICE: This software and all associated source code, binary files,
+documentation, assets, and design artifacts ("Software") are the exclusive
+proprietary property of the copyright holder.
+
+NO LICENSE GRANTED:
+Permission is NOT granted to any person or entity to:
+  1. Copy, reproduce, clone, download, mirror, or archive any portion of the
+     Software;
+  2. Modify, adapt, translate, reverse-engineer, decompile, or create
+     derivative works based upon the Software;
+  3. Distribute, publish, sublicense, sell, rent, lease, or transfer copies
+     of the Software in source or compiled form;
+  4. Use the Software for personal, commercial, research, or AI/ML training
+     purposes.
+
+Any unauthorized copying, cloning, modification, distribution, or use of this
+Software without the express, prior written consent of the copyright holder is
+strictly prohibited and constitutes copyright infringement subject to civil
+and criminal legal remedies under applicable intellectual property laws.
+
+For licensing inquiries or written permission requests, contact the copyright
+holder directly.
+
+THIRD-PARTY DEPENDENCIES:
+This Software links against independent third-party Rust crates listed in
+Cargo.toml, each governed solely by its own respective open-source license
+(MIT / Apache-2.0 / BSD / Zlib). No third-party GPL code is included in this
+clean-room codebase.

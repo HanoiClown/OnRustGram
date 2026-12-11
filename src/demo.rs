@@ -1,0 +1,215 @@
+use crate::models::{ChatKind, ChatSummary, EditRevision, StoredMessage, now_unix};
+use crate::storage::ArchiveStore;
+
+/// Populates a clean local sandbox inside the real `redb` ArchiveStore so the user
+/// can test Ghost Mode, Anti-Delete, Edit History diffs, filtering, and JSON export
+/// immediately before connecting live Telegram API credentials.
+pub fn seed_demo_sandbox(store: &ArchiveStore) -> anyhow::Result<Vec<ChatSummary>> {
+    let now = now_unix();
+
+    let chats = vec![
+        ChatSummary {
+            peer_id: 900_001,
+            access_hash: 0,
+            kind: ChatKind::User,
+            title: "Alex Mercer".into(),
+            username: Some("alex_dev".into()),
+            unread_count: 2,
+            last_message_preview: "Wait actually ignore that last link".into(),
+            last_timestamp: now - 45,
+            deleted_count: 1,
+            edited_count: 1,
+            pinned: true,
+        },
+        ChatSummary {
+            peer_id: -900_002,
+            access_hash: 0,
+            kind: ChatKind::Group,
+            title: "Rust Core Engineers".into(),
+            username: Some("rust_engineers".into()),
+            unread_count: 4,
+            last_message_preview: "Zero-GC MTProto client runs at 14 MB RAM!".into(),
+            last_timestamp: now - 320,
+            deleted_count: 1,
+            edited_count: 1,
+            pinned: false,
+        },
+        ChatSummary {
+            peer_id: -1_000_000_900_003,
+            access_hash: 0,
+            kind: ChatKind::Channel,
+            title: "Privacy & OpSec Feed".into(),
+            username: Some("opsec_updates".into()),
+            unread_count: 1,
+            last_message_preview: "Ghost Mode: read receipts & typing indicators blocked.".into(),
+            last_timestamp: now - 1200,
+            deleted_count: 0,
+            edited_count: 0,
+            pinned: false,
+        },
+        ChatSummary {
+            peer_id: 900_004,
+            access_hash: 0,
+            kind: ChatKind::SavedMessages,
+            title: "Saved Messages".into(),
+            username: None,
+            unread_count: 0,
+            last_message_preview: "API setup notes: https://my.telegram.org".into(),
+            last_timestamp: now - 3600,
+            deleted_count: 0,
+            edited_count: 0,
+            pinned: true,
+        },
+    ];
+
+    for c in &chats {
+        store.upsert_chat(c.clone())?;
+    }
+
+    let seed_messages = vec![
+        StoredMessage {
+            chat_id: 900_001,
+            msg_id: 101,
+            sender_name: "Alex Mercer".into(),
+            sender_id: Some(900_001),
+            text: "Hey! Are you online? Did you see my message?".into(),
+            media_badge: None,
+            timestamp: now - 600,
+            is_outgoing: false,
+            reply_to_msg_id: None,
+            is_deleted: false,
+            deleted_at: None,
+            edit_history: vec![],
+        },
+        StoredMessage {
+            chat_id: 900_001,
+            msg_id: 102,
+            sender_name: "Alex Mercer".into(),
+            sender_id: Some(900_001),
+            text: "Secret staging password was: hunter2-prod-99 (sent by mistake!)".into(),
+            media_badge: None,
+            timestamp: now - 420,
+            is_outgoing: false,
+            reply_to_msg_id: None,
+            is_deleted: true,
+            deleted_at: Some(now - 390),
+            edit_history: vec![],
+        },
+        StoredMessage {
+            chat_id: 900_001,
+            msg_id: 103,
+            sender_name: "You".into(),
+            sender_id: Some(1),
+            text: "Ghost Mode is ON — I read everything without sending double-checks.".into(),
+            media_badge: None,
+            timestamp: now - 240,
+            is_outgoing: true,
+            reply_to_msg_id: Some(101),
+            is_deleted: false,
+            deleted_at: None,
+            edit_history: vec![],
+        },
+        StoredMessage {
+            chat_id: 900_001,
+            msg_id: 104,
+            sender_name: "Alex Mercer".into(),
+            sender_id: Some(900_001),
+            text: "Let's meet at 19:30 instead of 18:00.".into(),
+            media_badge: None,
+            timestamp: now - 120,
+            is_outgoing: false,
+            reply_to_msg_id: None,
+            is_deleted: false,
+            deleted_at: None,
+            edit_history: vec![
+                EditRevision {
+                    previous_text: "Let's meet at 17:00 sharp.".into(),
+                    edited_at: now - 105,
+                },
+                EditRevision {
+                    previous_text: "Actually let's meet at 18:00.".into(),
+                    edited_at: now - 80,
+                },
+            ],
+        },
+        StoredMessage {
+            chat_id: -900_002,
+            msg_id: 201,
+            sender_name: "Elena K.".into(),
+            sender_id: Some(77),
+            text: "Just tested the pure-Rust MTProto build on Windows — instant startup!".into(),
+            media_badge: None,
+            timestamp: now - 900,
+            is_outgoing: false,
+            reply_to_msg_id: None,
+            is_deleted: false,
+            deleted_at: None,
+            edit_history: vec![],
+        },
+        StoredMessage {
+            chat_id: -900_002,
+            msg_id: 202,
+            sender_name: "Dmitry".into(),
+            sender_id: Some(88),
+            text: "I accidentally pasted an internal benchmark here and deleted it 3 seconds later.".into(),
+            media_badge: Some("[Document / Media]".into()),
+            timestamp: now - 640,
+            is_outgoing: false,
+            reply_to_msg_id: None,
+            is_deleted: true,
+            deleted_at: Some(now - 637),
+            edit_history: vec![],
+        },
+        StoredMessage {
+            chat_id: -900_002,
+            msg_id: 203,
+            sender_name: "Elena K.".into(),
+            sender_id: Some(77),
+            text: "Zero-GC MTProto client runs at 14 MB RAM with ACID redb message archival!".into(),
+            media_badge: None,
+            timestamp: now - 320,
+            is_outgoing: false,
+            reply_to_msg_id: Some(201),
+            is_deleted: false,
+            deleted_at: None,
+            edit_history: vec![EditRevision {
+                previous_text: "Zero-GC MTProto client runs at 18 MB RAM!".into(),
+                edited_at: now - 300,
+            }],
+        },
+        StoredMessage {
+            chat_id: -1_000_000_900_003,
+            msg_id: 301,
+            sender_name: "Privacy & OpSec Feed".into(),
+            sender_id: None,
+            text: "Ghost Mode active: outgoing read receipts, typing broadcasts, and online pings are blocked at the MTProto client layer.".into(),
+            media_badge: None,
+            timestamp: now - 1200,
+            is_outgoing: false,
+            reply_to_msg_id: None,
+            is_deleted: false,
+            deleted_at: None,
+            edit_history: vec![],
+        },
+        StoredMessage {
+            chat_id: 900_004,
+            msg_id: 401,
+            sender_name: "You".into(),
+            sender_id: Some(1),
+            text: "To connect your real Telegram account: click 'Connect Telegram' in the top bar and enter your api_id & api_hash from https://my.telegram.org.".into(),
+            media_badge: None,
+            timestamp: now - 3600,
+            is_outgoing: true,
+            reply_to_msg_id: None,
+            is_deleted: false,
+            deleted_at: None,
+            edit_history: vec![],
+        },
+    ];
+
+    for msg in seed_messages {
+        store.upsert_message(msg, true)?;
+    }
+
+    store.list_chats()
+}

@@ -1,0 +1,11 @@
+/target/
+*.redb
+*.redb-*
+*session*.json
+*session*.json.tmp
+.ayugram_rs_data/
+exports/
+**/*.rs.bk
+*.pdb
+.DS_Store
+Thumbs.db
