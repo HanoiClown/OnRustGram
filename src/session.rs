@@ -88,10 +88,16 @@ impl FileSession {
         self.data
             .lock()
             .map(|d| {
-                d.dc_options
+                let has_key = d
+                    .dc_options
                     .get(&d.home_dc)
                     .and_then(|dc| dc.auth_key)
-                    .is_some()
+                    .is_some();
+                let has_self = d
+                    .peer_infos
+                    .values()
+                    .any(|p| matches!(p, PeerInfo::User { is_self: Some(true), .. }));
+                has_key && has_self
             })
             .unwrap_or(false)
     }

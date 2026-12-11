@@ -74,6 +74,12 @@ impl ArchiveStore {
                     if chat.last_timestamp == 0 {
                         chat.last_timestamp = existing.last_timestamp;
                     }
+                    if chat.member_count.is_none() {
+                        chat.member_count = existing.member_count;
+                    }
+                    if chat.pinned_message.is_none() {
+                        chat.pinned_message = existing.pinned_message;
+                    }
                 }
             }
             let bytes = serde_json::to_vec(&chat)?;
@@ -287,6 +293,40 @@ impl ArchiveStore {
         Ok(messages)
     }
 
+    pub fn set_chat_folder(&self, chat_id: i64, folder_id: i32) -> Result<()> {
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(CHATS_TABLE)?;
+            let existing = table
+                .get(chat_id)?
+                .and_then(|g| serde_json::from_slice::<ChatSummary>(g.value()).ok());
+            if let Some(mut chat) = existing {
+                chat.folder_id = folder_id;
+                let bytes = serde_json::to_vec(&chat)?;
+                table.insert(chat_id, bytes.as_slice())?;
+            }
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
+    pub fn set_chat_pinned_message(&self, chat_id: i64, pinned: Option<String>) -> Result<()> {
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(CHATS_TABLE)?;
+            let existing = table
+                .get(chat_id)?
+                .and_then(|g| serde_json::from_slice::<ChatSummary>(g.value()).ok());
+            if let Some(mut chat) = existing {
+                chat.pinned_message = pinned;
+                let bytes = serde_json::to_vec(&chat)?;
+                table.insert(chat_id, bytes.as_slice())?;
+            }
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
     pub fn clear_unread(&self, chat_id: i64) -> Result<()> {
         let write_txn = self.db.begin_write()?;
         {
@@ -454,5 +494,50 @@ mod tests {
         assert!(loaded.ghost.save_deleted_messages);
 
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn archive_folder_roundtrip_moves_chat_between_main_and_archive() {
+        let path = temp_db_path("archive_folder");
+        let store = ArchiveStore::open(&path).unwrap();
+
+        let chat = ChatSummary {
+            peer_id: -100_123_456,
+            kind: ChatKind::Group,
+            folder_id: 0,
+            title: "Dev Group".into(),
+            member_count: Some(28),
+            pinned_message: Some("Welcome!".into()),
+            ..Default::default()
+        };
+        store.upsert_chat(chat).unwrap();
+
+        store.set_chat_folder(-100_123_456, 1).unwrap();
+        let archived = store.list_chats().unwrap();
+        assert_eq!(archived[0].folder_id, 1);
+        assert!(archived[0].is_archived());
+
+        store.set_chat_folder(-100_123_456, 0).unwrap();
+        let restored = store.list_chats().unwrap();
+        assert_eq!(restored[0].folder_id, 0);
+        assert!(!restored[0].is_archived());
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn resolved_api_credentials_uses_defaults_and_custom_override() {
+        let mut cfg = AppConfig::default();
+        let (id, hash, is_custom) = cfg.resolved_api_credentials();
+        assert_eq!(id, crate::models::DEFAULT_OPEN_SOURCE_API_ID);
+        assert_eq!(hash, crate::models::DEFAULT_OPEN_SOURCE_API_HASH);
+        assert!(!is_custom);
+
+        cfg.api_id = "24680".into();
+        cfg.api_hash = "abcdef1234567890abcdef1234567890".into();
+        let (id2, hash2, is_custom2) = cfg.resolved_api_credentials();
+        assert_eq!(id2, 24680);
+        assert_eq!(hash2, "abcdef1234567890abcdef1234567890");
+        assert!(is_custom2);
     }
 }

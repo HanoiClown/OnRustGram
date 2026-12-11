@@ -3,6 +3,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::i18n::UiLanguage;
 
+/// Default open-source Telegram Desktop test API credentials (same defaults used by
+/// telegramdesktop/tdesktop and AyuGramDesktop when custom credentials are not configured).
+/// Can be overridden at compile time via `ONRUSTGRAM_API_ID` / `ONRUSTGRAM_API_HASH`
+/// or at runtime in Settings -> API Settings.
+pub const DEFAULT_OPEN_SOURCE_API_ID: i32 = 17349;
+pub const DEFAULT_OPEN_SOURCE_API_HASH: &str = "344583e45741c457fe1862106095a5eb";
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GhostSettings {
     /// Master toggle for Ghost Mode privacy suite.
@@ -82,6 +89,36 @@ impl Default for AppConfig {
     }
 }
 
+impl AppConfig {
+    /// Resolves effective Telegram API credentials:
+    /// 1. User's custom saved credentials (if provided)
+    /// 2. Compile-time `ONRUSTGRAM_API_ID` / `ONRUSTGRAM_API_HASH` env vars
+    /// 3. Public open-source Telegram Desktop defaults (`17349`)
+    pub fn resolved_api_credentials(&self) -> (i32, String, bool) {
+        if let Ok(id) = self.api_id.trim().parse::<i32>() {
+            let hash = self.api_hash.trim();
+            if id > 0 && !hash.is_empty() {
+                return (id, hash.to_string(), true);
+            }
+        }
+        if let (Some(id_s), Some(hash)) = (
+            option_env!("ONRUSTGRAM_API_ID"),
+            option_env!("ONRUSTGRAM_API_HASH"),
+        ) {
+            if let Ok(id) = id_s.parse::<i32>() {
+                if id > 0 && !hash.is_empty() {
+                    return (id, hash.to_string(), true);
+                }
+            }
+        }
+        (
+            DEFAULT_OPEN_SOURCE_API_ID,
+            DEFAULT_OPEN_SOURCE_API_HASH.to_string(),
+            false,
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChatKind {
     User,
@@ -98,8 +135,12 @@ pub struct ChatSummary {
     /// Access hash required for Telegram API calls (0 for basic chats / ambient peers).
     pub access_hash: i64,
     pub kind: ChatKind,
+    /// Telegram folder ID: `0` = main chat list, `1` = Archived chats folder.
+    pub folder_id: i32,
     pub title: String,
     pub username: Option<String>,
+    pub member_count: Option<i32>,
+    pub pinned_message: Option<String>,
     pub unread_count: i32,
     pub last_sender_prefix: Option<String>,
     pub last_is_outgoing: bool,
@@ -116,8 +157,11 @@ impl Default for ChatSummary {
             peer_id: 0,
             access_hash: 0,
             kind: ChatKind::User,
+            folder_id: 0,
             title: String::new(),
             username: None,
+            member_count: None,
+            pinned_message: None,
             unread_count: 0,
             last_sender_prefix: None,
             last_is_outgoing: false,
@@ -127,6 +171,12 @@ impl Default for ChatSummary {
             edited_count: 0,
             pinned: false,
         }
+    }
+}
+
+impl ChatSummary {
+    pub fn is_archived(&self) -> bool {
+        self.folder_id == 1
     }
 }
 
@@ -176,6 +226,10 @@ pub struct CallLogEntry {
 pub enum AuthStage {
     Disconnected,
     Connecting(String),
+    QrReady {
+        login_url: String,
+        expires: i32,
+    },
     AwaitingCode {
         phone: String,
     },
@@ -221,6 +275,17 @@ pub fn format_time_short(ts: i64) -> String {
     } else {
         dt.format("%d.%m.%Y").to_string()
     }
+}
+
+pub fn format_time_hms(ts: i64) -> String {
+    if ts <= 0 {
+        return String::new();
+    }
+    let dt: DateTime<Local> = Local
+        .timestamp_opt(ts, 0)
+        .single()
+        .unwrap_or_else(Local::now);
+    dt.format("%H:%M:%S").to_string()
 }
 
 pub fn format_time_full(ts: i64) -> String {

@@ -43,6 +43,8 @@ pub enum Icon {
     Sort,
     Trash,
     Question,
+    Paperclip,
+    MutualArrows,
 }
 
 pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -554,6 +556,44 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 color,
             );
         }
+        Icon::Paperclip => {
+            let pts = vec![
+                pos2(c.x + s * 0.14, c.y - s * 0.24),
+                pos2(c.x - s * 0.14, c.y + s * 0.04),
+                pos2(c.x - s * 0.14, c.y + s * 0.18),
+                pos2(c.x - s * 0.02, c.y + s * 0.26),
+                pos2(c.x + s * 0.14, c.y + s * 0.14),
+                pos2(c.x + s * 0.26, c.y - s * 0.14),
+                pos2(c.x + s * 0.14, c.y - s * 0.32),
+                pos2(c.x - s * 0.04, c.y - s * 0.24),
+                pos2(c.x - s * 0.24, c.y - s * 0.04),
+            ];
+            painter.add(egui::Shape::line(pts, thin));
+        }
+        Icon::MutualArrows => {
+            // Top right-pointing arrow
+            let y1 = c.y - s * 0.15;
+            painter.line_segment([pos2(c.x - s * 0.30, y1), pos2(c.x + s * 0.28, y1)], thin);
+            painter.line_segment(
+                [pos2(c.x + s * 0.12, y1 - s * 0.14), pos2(c.x + s * 0.28, y1)],
+                thin,
+            );
+            painter.line_segment(
+                [pos2(c.x + s * 0.12, y1 + s * 0.14), pos2(c.x + s * 0.28, y1)],
+                thin,
+            );
+            // Bottom left-pointing arrow
+            let y2 = c.y + s * 0.17;
+            painter.line_segment([pos2(c.x - s * 0.28, y2), pos2(c.x + s * 0.30, y2)], thin);
+            painter.line_segment(
+                [pos2(c.x - s * 0.12, y2 - s * 0.14), pos2(c.x - s * 0.28, y2)],
+                thin,
+            );
+            painter.line_segment(
+                [pos2(c.x - s * 0.12, y2 + s * 0.14), pos2(c.x - s * 0.28, y2)],
+                thin,
+            );
+        }
     }
 }
 
@@ -611,4 +651,54 @@ pub fn paint_call_arrow(painter: &Painter, rect: Rect, outgoing: bool, missed: b
         painter.line_segment([b, pos2(b.x + s * 1.1, b.y)], stroke);
         painter.line_segment([b, pos2(b.x, b.y - s * 1.1)], stroke);
     }
+}
+
+/// Renders a real, camera-scannable Telegram QR code (`tg://login?token=...`)
+/// with quiet zone and centered Telegram paper-plane emblem (EC Level M).
+pub fn paint_qr_code(painter: &Painter, rect: Rect, data: &str, accent: Color32) -> bool {
+    let Ok(code) = qrcode::QrCode::with_error_correction_level(data.as_bytes(), qrcode::EcLevel::M)
+    else {
+        return false;
+    };
+
+    painter.rect_filled(rect, CornerRadius::same(14), Color32::WHITE);
+
+    let modules = code.width();
+    let pad = (rect.width() * 0.08).max(12.0);
+    let inner = rect.shrink(pad);
+    let side = inner.width().min(inner.height());
+    let origin = pos2(
+        inner.center().x - side * 0.5,
+        inner.center().y - side * 0.5,
+    );
+    let cell = side / modules as f32;
+    let dark = Color32::from_rgb(18, 28, 40);
+
+    // Leave a tiny centered circular clear area for the Telegram emblem (well within EC-M tolerance).
+    let logo_r = side * 0.115;
+    let center = rect.center();
+
+    for y in 0..modules {
+        for x in 0..modules {
+            if code[(x, y)] == qrcode::Color::Dark {
+                let mr = Rect::from_min_size(
+                    pos2(origin.x + x as f32 * cell, origin.y + y as f32 * cell),
+                    Vec2::splat(cell + 0.35),
+                );
+                if mr.center().distance(center) > logo_r + cell * 0.4 {
+                    painter.rect_filled(mr, CornerRadius::same(1), dark);
+                }
+            }
+        }
+    }
+
+    painter.circle_filled(center, logo_r, Color32::WHITE);
+    painter.circle_filled(center, logo_r * 0.84, accent);
+    paint_icon(
+        painter,
+        Rect::from_center_size(center, Vec2::splat(logo_r * 1.05)),
+        Icon::Send,
+        Color32::WHITE,
+    );
+    true
 }
