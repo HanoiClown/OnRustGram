@@ -1,6 +1,6 @@
 [package]
 name = "OnRustGram"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "Clean-room Rust desktop Telegram client with authentic Telegram/AyuGram Night Mode UI, Ghost Mode, Anti-Delete, Edit Diffs, Multi-Account, Proxy & Passcode Encryption."

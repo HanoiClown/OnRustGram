@@ -36,7 +36,6 @@ pub enum Icon {
     Pin,
     Send,
     Link,
-    Gift,
     Calendar,
     ChevronUp,
     ChevronDown,
@@ -48,6 +47,13 @@ pub enum Icon {
     Emoji,
     Document,
     Download,
+    ShieldStar,
+    ClipboardHistory,
+    SidebarRight,
+    WindowMin,
+    WindowMax,
+    WindowRestore,
+    WindowClose,
 }
 
 pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -468,24 +474,6 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.rect_stroke(r1, CornerRadius::same(5), thin, egui::StrokeKind::Inside);
             painter.rect_stroke(r2, CornerRadius::same(5), thin, egui::StrokeKind::Inside);
         }
-        Icon::Gift => {
-            let box_r = Rect::from_min_max(
-                pos2(c.x - s * 0.28, c.y - s * 0.06),
-                pos2(c.x + s * 0.28, c.y + s * 0.30),
-            );
-            painter.rect_stroke(box_r, CornerRadius::same(2), thin, egui::StrokeKind::Inside);
-            painter.line_segment(
-                [pos2(c.x, c.y - s * 0.20), pos2(c.x, c.y + s * 0.30)],
-                thin,
-            );
-            painter.line_segment(
-                [
-                    pos2(c.x - s * 0.32, c.y - s * 0.06),
-                    pos2(c.x + s * 0.32, c.y - s * 0.06),
-                ],
-                thin,
-            );
-        }
         Icon::Calendar => {
             let r = Rect::from_center_size(pos2(c.x, c.y + s * 0.04), Vec2::new(s * 0.62, s * 0.56));
             painter.rect_stroke(r, CornerRadius::same(2), thin, egui::StrokeKind::Inside);
@@ -536,18 +524,30 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             }
         }
         Icon::Trash => {
-            let body = Rect::from_min_max(
-                pos2(c.x - s * 0.22, c.y - s * 0.14),
-                pos2(c.x + s * 0.22, c.y + s * 0.30),
+            // Crisp trash bin with top handle, lid bar, tapered body, and two vertical ribs
+            let handle = Rect::from_min_max(
+                pos2(c.x - s * 0.11, c.y - s * 0.30),
+                pos2(c.x + s * 0.11, c.y - s * 0.19),
             );
-            painter.rect_stroke(body, CornerRadius::same(2), thin, egui::StrokeKind::Inside);
+            painter.rect_stroke(handle, CornerRadius::same(1), thin, egui::StrokeKind::Inside);
             painter.line_segment(
                 [
-                    pos2(c.x - s * 0.30, c.y - s * 0.14),
-                    pos2(c.x + s * 0.30, c.y - s * 0.14),
+                    pos2(c.x - s * 0.30, c.y - s * 0.19),
+                    pos2(c.x + s * 0.30, c.y - s * 0.19),
                 ],
-                thin,
+                stroke,
             );
+            let body = Rect::from_min_max(
+                pos2(c.x - s * 0.22, c.y - s * 0.19),
+                pos2(c.x + s * 0.22, c.y + s * 0.31),
+            );
+            painter.rect_stroke(body, CornerRadius::same(3), thin, egui::StrokeKind::Inside);
+            for dx in [-s * 0.08, s * 0.08] {
+                painter.line_segment(
+                    [pos2(c.x + dx, c.y - s * 0.07), pos2(c.x + dx, c.y + s * 0.20)],
+                    thin,
+                );
+            }
         }
         Icon::Question => {
             painter.circle_stroke(c, s * 0.30, thin);
@@ -645,11 +645,93 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 stroke,
             );
         }
+        Icon::ShieldStar => {
+            // AyuGram-style Ghost / Privacy shield icon (exact Screenshot 5 aesthetic)
+            let shield = vec![
+                pos2(c.x, c.y - s * 0.34),
+                pos2(c.x + s * 0.29, c.y - s * 0.22),
+                pos2(c.x + s * 0.27, c.y + s * 0.07),
+                pos2(c.x, c.y + s * 0.35),
+                pos2(c.x - s * 0.27, c.y + s * 0.07),
+                pos2(c.x - s * 0.29, c.y - s * 0.22),
+            ];
+            painter.add(egui::Shape::closed_line(shield, stroke));
+            let mut star = Vec::with_capacity(10);
+            for i in 0..10 {
+                let a = -PI / 2.0 + (i as f32) * PI / 5.0;
+                let r = if i % 2 == 0 { s * 0.15 } else { s * 0.065 };
+                star.push(pos2(c.x + a.cos() * r, c.y - s * 0.01 + a.sin() * r));
+            }
+            painter.add(egui::Shape::closed_line(star, thin));
+        }
+        Icon::ClipboardHistory => {
+            // AyuGram-style Deleted/Edited archive clipboard icon (exact Screenshot 5 aesthetic)
+            let board = Rect::from_min_max(
+                pos2(c.x - s * 0.25, c.y - s * 0.23),
+                pos2(c.x + s * 0.25, c.y + s * 0.33),
+            );
+            painter.rect_stroke(board, CornerRadius::same(4), stroke, egui::StrokeKind::Inside);
+            let clip = Rect::from_min_max(
+                pos2(c.x - s * 0.12, c.y - s * 0.32),
+                pos2(c.x + s * 0.12, c.y - s * 0.16),
+            );
+            painter.rect_filled(clip, CornerRadius::same(2), color);
+            for dy in [0.0, s * 0.14] {
+                painter.line_segment(
+                    [pos2(c.x - s * 0.13, c.y + dy), pos2(c.x + s * 0.13, c.y + dy)],
+                    thin,
+                );
+            }
+        }
+        Icon::SidebarRight => {
+            // Authentic Telegram Desktop split-pane info sidebar toggle icon (exact Screenshot 5!)
+            let outer = Rect::from_center_size(c, Vec2::new(s * 0.68, s * 0.56));
+            painter.rect_stroke(outer, CornerRadius::same(4), stroke, egui::StrokeKind::Inside);
+            let split_x = outer.right() - outer.width() * 0.34;
+            painter.line_segment(
+                [pos2(split_x, outer.top()), pos2(split_x, outer.bottom())],
+                stroke,
+            );
+        }
+        Icon::WindowMin => {
+            let w_stroke = Stroke::new(1.15, color);
+            painter.line_segment([pos2(c.x - 5.0, c.y), pos2(c.x + 5.0, c.y)], w_stroke);
+        }
+        Icon::WindowMax => {
+            let w_stroke = Stroke::new(1.15, color);
+            let r = Rect::from_center_size(c, Vec2::splat(9.5));
+            painter.rect_stroke(r, CornerRadius::same(1), w_stroke, egui::StrokeKind::Inside);
+        }
+        Icon::WindowRestore => {
+            let w_stroke = Stroke::new(1.15, color);
+            let front = Rect::from_center_size(pos2(c.x - 1.2, c.y + 1.2), Vec2::splat(8.0));
+            painter.rect_stroke(front, CornerRadius::same(1), w_stroke, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [pos2(front.left() + 2.0, front.top() - 2.5), pos2(front.right() + 2.5, front.top() - 2.5)],
+                w_stroke,
+            );
+            painter.line_segment(
+                [pos2(front.right() + 2.5, front.top() - 2.5), pos2(front.right() + 2.5, front.bottom() - 2.0)],
+                w_stroke,
+            );
+        }
+        Icon::WindowClose => {
+            let w_stroke = Stroke::new(1.2, color);
+            painter.line_segment([pos2(c.x - 4.5, c.y - 4.5), pos2(c.x + 4.5, c.y + 4.5)], w_stroke);
+            painter.line_segment([pos2(c.x + 4.5, c.y - 4.5), pos2(c.x - 4.5, c.y + 4.5)], w_stroke);
+        }
     }
 }
 
 pub fn icon_button(ui: &mut Ui, icon: Icon, size: f32, color: Color32, hover_color: Color32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    if resp.hovered() {
+        ui.painter().circle_filled(
+            rect.center(),
+            size * 0.5,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+        );
+    }
     let c = if resp.hovered() { hover_color } else { color };
     paint_icon(ui.painter(), rect.shrink(size * 0.18), icon, c);
     resp

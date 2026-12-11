@@ -4,7 +4,13 @@
 *session*.json
 *session*.json.tmp
 .ayugram_rs_data/
+.onrustgram_data/
+sessions/
+archives/
+cache/
+downloads/
 exports/
+.env
 **/*.rs.bk
 *.pdb
 .DS_Store

@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use chrono::{DateTime, Local, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Local, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::UiLanguage;
@@ -222,6 +222,32 @@ pub struct TransferProgress {
     pub is_upload: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct MyProfileData {
+    pub user_id: i64,
+    pub first_name: String,
+    pub last_name: String,
+    pub username: String,
+    pub phone: String,
+    pub bio: String,
+    pub avatar_path: Option<String>,
+    pub dc_id: i32,
+}
+
+impl MyProfileData {
+    pub fn full_name(&self) -> String {
+        let f = self.first_name.trim();
+        let l = self.last_name.trim();
+        if l.is_empty() {
+            f.to_string()
+        } else if f.is_empty() {
+            l.to_string()
+        } else {
+            format!("{f} {l}")
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -267,7 +293,7 @@ impl Default for AppConfig {
             notifications_enabled: true,
             notification_sounds: true,
             mute_archived: true,
-            minimize_to_tray: false,
+            minimize_to_tray: true,
             show_seconds_in_time: true,
             compact_bubbles: false,
             auto_download_photos: true,
@@ -681,6 +707,65 @@ pub fn format_time_full(ts: i64) -> String {
         .single()
         .unwrap_or_else(Local::now);
     dt.format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+pub fn format_date_divider(ts: i64, lang: UiLanguage) -> String {
+    use chrono::Datelike;
+    if ts <= 0 {
+        return String::new();
+    }
+    let dt: DateTime<Local> = Local
+        .timestamp_opt(ts, 0)
+        .single()
+        .unwrap_or_else(Local::now);
+    let today = Local::now().date_naive();
+    let msg_date = dt.date_naive();
+    let diff = (today - msg_date).num_days();
+    match (lang, diff) {
+        (UiLanguage::English, 0) => "Today".to_string(),
+        (UiLanguage::English, 1) => "Yesterday".to_string(),
+        (UiLanguage::Russian, 0) => "Сегодня".to_string(),
+        (UiLanguage::Russian, 1) => "Вчера".to_string(),
+        (UiLanguage::Russian, _) => {
+            let month = match msg_date.month() {
+                1 => "января",
+                2 => "февраля",
+                3 => "марта",
+                4 => "апреля",
+                5 => "мая",
+                6 => "июня",
+                7 => "июля",
+                8 => "августа",
+                9 => "сентября",
+                10 => "октября",
+                11 => "ноября",
+                _ => "декабря",
+            };
+            if msg_date.year() == today.year() {
+                format!("{} {month}", msg_date.day())
+            } else {
+                format!("{} {month} {}", msg_date.day(), msg_date.year())
+            }
+        }
+        (UiLanguage::English, _) => {
+            if msg_date.year() == today.year() {
+                dt.format("%B %-d").to_string()
+            } else {
+                dt.format("%B %-d, %Y").to_string()
+            }
+        }
+    }
+}
+
+pub fn date_day_key(ts: i64) -> i64 {
+    if ts <= 0 {
+        return 0;
+    }
+    let dt: DateTime<Local> = Local
+        .timestamp_opt(ts, 0)
+        .single()
+        .unwrap_or_else(Local::now);
+    dt.date_naive().num_days_from_ce() as i64
 }
 
 pub fn initials_for(title: &str) -> String {

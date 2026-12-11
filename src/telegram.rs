@@ -27,8 +27,9 @@ use tokio::task::JoinHandle;
 
 use crate::models::{
     AuthStage, ChatInfoData, ChatKind, ChatMemberInfo, ChatSummary, ContactEntry, CustomFolder,
-    ForumTopicEntry, GhostSettings, PollData, PollOptionData, ReactionEntry, StoredMessage,
-    TransferProgress, WebPagePreview, is_image_path, is_text_previewable_path, now_unix,
+    ForumTopicEntry, GhostSettings, MyProfileData, PollData, PollOptionData, ReactionEntry,
+    StoredMessage, TransferProgress, WebPagePreview, is_image_path, is_text_previewable_path,
+    now_unix,
 };
 use crate::richtext::{entities_from_tl, entities_to_tl, parse_outgoing_markdown};
 use crate::session::FileSession;
@@ -136,6 +137,18 @@ pub enum BackendCommand {
     LoadForumTopics {
         chat: ChatSummary,
     },
+    SearchGlobal {
+        query: String,
+    },
+    LoadMyProfile,
+    UpdateProfile {
+        first_name: String,
+        last_name: String,
+        bio: String,
+    },
+    UpdateUsername {
+        username: String,
+    },
     SwitchAccount {
         session_path: PathBuf,
         store: ArchiveStore,
@@ -175,6 +188,11 @@ pub enum BackendEvent {
         chat_id: i64,
         topics: Vec<ForumTopicEntry>,
     },
+    GlobalSearchResults {
+        query: String,
+        results: Vec<ChatSummary>,
+    },
+    MyProfileLoaded(MyProfileData),
     TransferProgress(TransferProgress),
     TransferFinished {
         chat_id: i64,
@@ -1769,6 +1787,96 @@ pub fn spawn_telegram_backend(
                             };
                             load_and_emit_forum_topics(&conn.client, &chat, &evt_tx, &repaint_ctx).await;
                         }
+
+                        BackendCommand::SearchGlobal { query } => {
+                            let Some(conn) = active.as_ref() else {
+                                continue;
+                            };
+                            search_global_and_emit(
+                                &conn.client,
+                                &conn.session,
+                                &query,
+                                &avatar_cache_dir,
+                                &evt_tx,
+                                &repaint_ctx,
+                            )
+                            .await;
+                        }
+
+                        BackendCommand::LoadMyProfile => {
+                            let Some(conn) = active.as_ref() else {
+                                continue;
+                            };
+                            load_and_emit_my_profile(
+                                &conn.client,
+                                &conn.session,
+                                &avatar_cache_dir,
+                                &evt_tx,
+                                &repaint_ctx,
+                            )
+                            .await;
+                        }
+
+                        BackendCommand::UpdateProfile {
+                            first_name,
+                            last_name,
+                            bio,
+                        } => {
+                            let Some(conn) = active.as_ref() else {
+                                continue;
+                            };
+                            let req = tl::functions::account::UpdateProfile {
+                                first_name: Some(first_name),
+                                last_name: Some(last_name),
+                                about: Some(bio),
+                            };
+                            match conn.client.invoke(&req).await {
+                                Ok(_) => {
+                                    load_and_emit_my_profile(
+                                        &conn.client,
+                                        &conn.session,
+                                        &avatar_cache_dir,
+                                        &evt_tx,
+                                        &repaint_ctx,
+                                    )
+                                    .await;
+                                    emit(BackendEvent::Status("Profile updated on Telegram!".into()));
+                                }
+                                Err(err) => {
+                                    emit(BackendEvent::Error(format!(
+                                        "Failed to update profile: {err}"
+                                    )));
+                                }
+                            }
+                        }
+
+                        BackendCommand::UpdateUsername { username } => {
+                            let Some(conn) = active.as_ref() else {
+                                continue;
+                            };
+                            let clean = username.trim().trim_start_matches('@').to_string();
+                            let req = tl::functions::account::UpdateUsername { username: clean };
+                            match conn.client.invoke(&req).await {
+                                Ok(_) => {
+                                    load_and_emit_my_profile(
+                                        &conn.client,
+                                        &conn.session,
+                                        &avatar_cache_dir,
+                                        &evt_tx,
+                                        &repaint_ctx,
+                                    )
+                                    .await;
+                                    emit(BackendEvent::Status(
+                                        "Username updated on Telegram!".into(),
+                                    ));
+                                }
+                                Err(err) => {
+                                    emit(BackendEvent::Error(format!(
+                                        "Failed to update username: {err}"
+                                    )));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2091,6 +2199,14 @@ async fn finish_authorization(
     .await;
     load_and_emit_contacts(&conn.client, evt_tx, repaint_ctx).await;
     load_and_emit_dialog_filters(&conn.client, evt_tx, repaint_ctx).await;
+    load_and_emit_my_profile(
+        &conn.client,
+        &conn.session,
+        avatar_cache_dir,
+        evt_tx,
+        repaint_ctx,
+    )
+    .await;
 
     if let Some(updates_rx) = conn.updates_rx.take() {
         let client = conn.client.clone();
@@ -2207,6 +2323,65 @@ async fn handle_live_update(
             };
             let notify_sender = stored.sender_name.clone();
             let is_incoming = !stored.is_outgoing;
+
+            // Ensure brand-new chats automatically appear in the sidebar
+            if let Ok(existing_chats) = store.list_chats() {
+                if !existing_chats.iter().any(|c| c.peer_id == chat_id) {
+                    if let Some(peer) = msg.peer() {
+                        let (kind, title, username, access_hash) = match peer {
+                            Peer::User(u) => (
+                                if u.is_self() {
+                                    ChatKind::SavedMessages
+                                } else {
+                                    ChatKind::User
+                                },
+                                {
+                                    let n = u.full_name();
+                                    if n.is_empty() {
+                                        format!("User {chat_id}")
+                                    } else {
+                                        n
+                                    }
+                                },
+                                u.username().map(ToString::to_string),
+                                match &u.raw {
+                                    tl::enums::User::User(raw) => raw.access_hash.unwrap_or(0),
+                                    _ => 0,
+                                },
+                            ),
+                            Peer::Group(g) => (
+                                ChatKind::Group,
+                                g.title().unwrap_or("Group").to_string(),
+                                g.username().map(ToString::to_string),
+                                match &g.raw {
+                                    tl::enums::Chat::Channel(c) => c.access_hash.unwrap_or(0),
+                                    _ => 0,
+                                },
+                            ),
+                            Peer::Channel(c) => (
+                                ChatKind::Channel,
+                                c.title().to_string(),
+                                c.username().map(ToString::to_string),
+                                c.raw.access_hash.unwrap_or(0),
+                            ),
+                            Peer::Community(c) => {
+                                (ChatKind::Channel, c.title().to_string(), None, 0)
+                            }
+                        };
+                        let _ = store.upsert_chat(ChatSummary {
+                            peer_id: chat_id,
+                            access_hash,
+                            kind,
+                            title,
+                            username,
+                            last_message_preview: notify_preview.clone(),
+                            last_timestamp: stored.timestamp,
+                            unread_count: if is_incoming { 1 } else { 0 },
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
 
             let _ = store.upsert_message(stored, ghost.save_edit_history);
 
@@ -2364,7 +2539,7 @@ async fn load_and_emit_dialogs(
     evt_tx: &mpsc::UnboundedSender<BackendEvent>,
     repaint_ctx: &egui::Context,
 ) {
-    let mut iter = client.iter_dialogs().limit(80);
+    let mut iter = client.iter_dialogs().limit(150);
     let mut avatars_queued = 0usize;
     while let Ok(Some(dialog)) = iter.next().await {
         if matches!(dialog.raw, tl::enums::Dialog::Folder(_)) {
@@ -3523,5 +3698,311 @@ async fn load_and_emit_chat_info(
         online_count,
         members,
     }));
+    repaint_ctx.request_repaint();
+}
+
+fn push_search_peers(
+    users: Vec<tl::enums::User>,
+    chats: Vec<tl::enums::Chat>,
+    avatar_cache_dir: &Path,
+    peer_infos: &mut Vec<PeerInfo>,
+    seen: &mut HashSet<i64>,
+    results: &mut Vec<ChatSummary>,
+) {
+    for u_enum in users {
+        if let tl::enums::User::User(u) = u_enum {
+            let Some(bot_id) = PeerId::user(u.id).and_then(PeerId::bot_api_dialog_id) else {
+                continue;
+            };
+            peer_infos.push(PeerInfo::User {
+                id: u.id,
+                auth: u.access_hash.map(PeerAuth::from_hash),
+                bot: Some(u.bot),
+                is_self: Some(u.is_self),
+            });
+            if !seen.insert(bot_id) {
+                continue;
+            }
+            let mut title = u.first_name.clone().unwrap_or_default();
+            if let Some(last) = u.last_name.as_deref() {
+                if !last.is_empty() {
+                    if !title.is_empty() {
+                        title.push(' ');
+                    }
+                    title.push_str(last);
+                }
+            }
+            if title.is_empty() {
+                title = u
+                    .username
+                    .as_ref()
+                    .map(|un| format!("@{un}"))
+                    .unwrap_or_else(|| format!("User {}", u.id));
+            }
+            let preview = u
+                .username
+                .as_ref()
+                .map(|un| format!("@{un}"))
+                .unwrap_or_else(|| user_status_text(&u.status));
+            let av_file = avatar_cache_dir.join(format!("{bot_id}.jpg"));
+            results.push(ChatSummary {
+                peer_id: bot_id,
+                access_hash: u.access_hash.unwrap_or(0),
+                kind: if u.is_self {
+                    ChatKind::SavedMessages
+                } else {
+                    ChatKind::User
+                },
+                title,
+                username: u.username,
+                avatar_path: av_file
+                    .is_file()
+                    .then(|| av_file.to_string_lossy().into_owned()),
+                last_message_preview: preview,
+                ..Default::default()
+            });
+        }
+    }
+
+    for c_enum in chats {
+        match c_enum {
+            tl::enums::Chat::Channel(c) => {
+                let Some(bot_id) = PeerId::channel(c.id).and_then(PeerId::bot_api_dialog_id) else {
+                    continue;
+                };
+                let ch_kind = if c.broadcast {
+                    ChannelKind::Broadcast
+                } else if c.gigagroup {
+                    ChannelKind::Gigagroup
+                } else {
+                    ChannelKind::Megagroup
+                };
+                peer_infos.push(PeerInfo::Channel {
+                    id: c.id,
+                    auth: c.access_hash.map(PeerAuth::from_hash),
+                    kind: Some(ch_kind),
+                });
+                if !seen.insert(bot_id) {
+                    continue;
+                }
+                let kind = if c.broadcast {
+                    ChatKind::Channel
+                } else {
+                    ChatKind::Group
+                };
+                let preview = match (&c.username, c.participants_count) {
+                    (Some(un), Some(n)) => format!("@{un} · {n}"),
+                    (Some(un), None) => format!("@{un}"),
+                    (None, Some(n)) => format!("{n} members"),
+                    _ => String::new(),
+                };
+                let av_file = avatar_cache_dir.join(format!("{bot_id}.jpg"));
+                results.push(ChatSummary {
+                    peer_id: bot_id,
+                    access_hash: c.access_hash.unwrap_or(0),
+                    kind,
+                    title: c.title,
+                    username: c.username,
+                    avatar_path: av_file
+                        .is_file()
+                        .then(|| av_file.to_string_lossy().into_owned()),
+                    member_count: c.participants_count,
+                    last_message_preview: preview,
+                    is_forum: c.forum,
+                    ..Default::default()
+                });
+            }
+            tl::enums::Chat::Chat(c) => {
+                let Some(bot_id) = PeerId::chat(c.id).and_then(PeerId::bot_api_dialog_id) else {
+                    continue;
+                };
+                peer_infos.push(PeerInfo::Chat { id: c.id });
+                if !seen.insert(bot_id) {
+                    continue;
+                }
+                let av_file = avatar_cache_dir.join(format!("{bot_id}.jpg"));
+                results.push(ChatSummary {
+                    peer_id: bot_id,
+                    access_hash: 0,
+                    kind: ChatKind::Group,
+                    title: c.title,
+                    avatar_path: av_file
+                        .is_file()
+                        .then(|| av_file.to_string_lossy().into_owned()),
+                    member_count: Some(c.participants_count),
+                    last_message_preview: format!("{} members", c.participants_count),
+                    ..Default::default()
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn search_global_and_emit(
+    client: &Client,
+    session: &Arc<FileSession>,
+    raw_query: &str,
+    avatar_cache_dir: &Path,
+    evt_tx: &mpsc::UnboundedSender<BackendEvent>,
+    repaint_ctx: &egui::Context,
+) {
+    let trimmed = raw_query.trim();
+    if trimmed.is_empty() {
+        let _ = evt_tx.send(BackendEvent::GlobalSearchResults {
+            query: String::new(),
+            results: Vec::new(),
+        });
+        repaint_ctx.request_repaint();
+        return;
+    }
+
+    let handle_candidate = trimmed
+        .trim_start_matches("https://t.me/")
+        .trim_start_matches("http://t.me/")
+        .trim_start_matches("t.me/")
+        .trim_start_matches('@');
+    let mut results = Vec::new();
+    let mut seen = HashSet::new();
+    let mut peer_infos = Vec::new();
+
+    // 1. Exact @username resolution (works even for users/channels that contacts.search skips!)
+    if handle_candidate.len() >= 4
+        && handle_candidate
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        let resolve_req = tl::functions::contacts::ResolveUsername {
+            username: handle_candidate.to_string(),
+            referer: None,
+        };
+        if let Ok(tl::enums::contacts::ResolvedPeer::Peer(res)) =
+            client.invoke(&resolve_req).await
+        {
+            push_search_peers(
+                res.users,
+                res.chats,
+                avatar_cache_dir,
+                &mut peer_infos,
+                &mut seen,
+                &mut results,
+            );
+        }
+    }
+
+    // 2. Fuzzy Telegram global search (users, bots, public groups & channels)
+    let search_q = trimmed.trim_start_matches('@').to_string();
+    if search_q.chars().count() >= 2 {
+        let req = tl::functions::contacts::Search {
+            broadcasts: false,
+            bots: false,
+            q: search_q,
+            limit: 20,
+        };
+        if let Ok(tl::enums::contacts::Found::Found(found)) = client.invoke(&req).await {
+            push_search_peers(
+                found.users,
+                found.chats,
+                avatar_cache_dir,
+                &mut peer_infos,
+                &mut seen,
+                &mut results,
+            );
+        }
+    }
+
+    if !peer_infos.is_empty() {
+        let _ = session.cache_peers(peer_infos).await;
+    }
+
+    let _ = evt_tx.send(BackendEvent::GlobalSearchResults {
+        query: raw_query.to_string(),
+        results,
+    });
+    repaint_ctx.request_repaint();
+}
+
+async fn load_and_emit_my_profile(
+    client: &Client,
+    session: &Arc<FileSession>,
+    avatar_cache_dir: &Path,
+    evt_tx: &mpsc::UnboundedSender<BackendEvent>,
+    repaint_ctx: &egui::Context,
+) {
+    let dc_id = session.home_dc_id().unwrap_or(2);
+    let mut profile = MyProfileData {
+        dc_id,
+        ..Default::default()
+    };
+
+    if let Ok(me) = client.get_me().await {
+        let uid = me.id().bot_api_dialog_id().unwrap_or(0);
+        profile.user_id = uid;
+        if let tl::enums::User::User(u) = &me.raw {
+            profile.first_name = u.first_name.clone().unwrap_or_default();
+            profile.last_name = u.last_name.clone().unwrap_or_default();
+            profile.username = u.username.clone().unwrap_or_default();
+            if let Some(p) = &u.phone {
+                profile.phone = if p.starts_with('+') {
+                    p.clone()
+                } else {
+                    format!("+{p}")
+                };
+            }
+        }
+        // Download real circular self avatar!
+        let peer = Peer::User(me);
+        let dest = avatar_cache_dir.join(format!("self_{uid}.jpg"));
+        if let Ok(Some(chat_photo)) = peer.photo(false).await {
+            let _ = std::fs::create_dir_all(avatar_cache_dir);
+            if client.download_media(&chat_photo, &dest).await.is_ok() && dest.is_file() {
+                profile.avatar_path = Some(dest.to_string_lossy().into_owned());
+            }
+        } else if dest.is_file() {
+            profile.avatar_path = Some(dest.to_string_lossy().into_owned());
+        }
+    }
+
+    if let Ok(tl::enums::users::UserFull::Full(res)) = client
+        .invoke(&tl::functions::users::GetFullUser {
+            id: tl::enums::InputUser::UserSelf,
+        })
+        .await
+    {
+        let tl::enums::UserFull::Full(full) = res.full_user;
+        profile.bio = full.about.unwrap_or_default();
+        for u_enum in res.users {
+            if let tl::enums::User::User(u) = u_enum {
+                if u.is_self {
+                    profile.user_id = u.id;
+                    profile.first_name = u.first_name.unwrap_or_default();
+                    profile.last_name = u.last_name.unwrap_or_default();
+                    profile.username = u.username.unwrap_or_default();
+                    if let Some(p) = u.phone {
+                        profile.phone = if p.starts_with('+') {
+                            p
+                        } else {
+                            format!("+{p}")
+                        };
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    let full_name = profile.full_name();
+    let _ = evt_tx.send(BackendEvent::AuthChanged(AuthStage::Authorized {
+        user_name: if full_name.is_empty() {
+            "Telegram User".into()
+        } else {
+            full_name
+        },
+        username: (!profile.username.is_empty()).then(|| profile.username.clone()),
+        phone: (!profile.phone.is_empty()).then(|| profile.phone.clone()),
+        user_id: profile.user_id,
+        dc_id: profile.dc_id,
+    }));
+    let _ = evt_tx.send(BackendEvent::MyProfileLoaded(profile));
     repaint_ctx.request_repaint();
 }

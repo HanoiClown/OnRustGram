@@ -1,4 +1,8 @@
-use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::app_icon::generate_rgba_icon;
@@ -13,14 +17,11 @@ pub enum TrayAction {
 
 pub struct TrayController {
     _tray: TrayIcon,
-    id_show: MenuId,
-    id_ghost: MenuId,
-    id_lock: MenuId,
-    id_quit: MenuId,
+    pending: Arc<Mutex<Vec<TrayAction>>>,
 }
 
 impl TrayController {
-    pub fn try_new() -> Option<Self> {
+    pub fn try_new(ctx: egui::Context, data_dir: PathBuf) -> Option<Self> {
         let menu = Menu::new();
         let item_show = MenuItem::new("Show OnRustGram", true, None);
         let item_ghost = MenuItem::new("Toggle Ghost Mode", true, None);
@@ -46,39 +47,95 @@ impl TrayController {
             .build()
             .ok()?;
 
+        let pending = Arc::new(Mutex::new(Vec::new()));
+        let pending_bg = Arc::clone(&pending);
+        let wake_signal_path = data_dir.join("wake.signal");
+
+        // Background watcher wakes the hidden eframe window immediately on tray click,
+        // menu selection, or single-instance relaunch signal!
+        std::thread::spawn(move || {
+            loop {
+                let mut wake_show = false;
+                let mut had_any = false;
+
+                if wake_signal_path.exists() {
+                    let _ = std::fs::remove_file(&wake_signal_path);
+                    had_any = true;
+                    wake_show = true;
+                    if let Ok(mut q) = pending_bg.lock() {
+                        q.push(TrayAction::ShowWindow);
+                    }
+                }
+
+                while let Ok(evt) = MenuEvent::receiver().try_recv() {
+                    had_any = true;
+                    let act = if evt.id == id_show {
+                        wake_show = true;
+                        Some(TrayAction::ShowWindow)
+                    } else if evt.id == id_ghost {
+                        Some(TrayAction::ToggleGhost)
+                    } else if evt.id == id_lock {
+                        wake_show = true;
+                        Some(TrayAction::LockApp)
+                    } else if evt.id == id_quit {
+                        wake_show = true;
+                        Some(TrayAction::Quit)
+                    } else {
+                        None
+                    };
+                    if let Some(a) = act {
+                        if let Ok(mut q) = pending_bg.lock() {
+                            q.push(a);
+                        }
+                    }
+                }
+
+                while let Ok(evt) = TrayIconEvent::receiver().try_recv() {
+                    let is_restore = matches!(
+                        evt,
+                        TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } | TrayIconEvent::DoubleClick {
+                            button: MouseButton::Left,
+                            ..
+                        }
+                    );
+                    if is_restore {
+                        had_any = true;
+                        wake_show = true;
+                        if let Ok(mut q) = pending_bg.lock() {
+                            q.push(TrayAction::ShowWindow);
+                        }
+                    }
+                }
+
+                if wake_show {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                if had_any {
+                    ctx.request_repaint();
+                }
+
+                std::thread::sleep(Duration::from_millis(80));
+            }
+        });
+
         Some(Self {
             _tray: tray,
-            id_show,
-            id_ghost,
-            id_lock,
-            id_quit,
+            pending,
         })
     }
 
     pub fn poll_actions(&self) -> Vec<TrayAction> {
-        let mut actions = Vec::new();
-        while let Ok(evt) = MenuEvent::receiver().try_recv() {
-            if evt.id == self.id_show {
-                actions.push(TrayAction::ShowWindow);
-            } else if evt.id == self.id_ghost {
-                actions.push(TrayAction::ToggleGhost);
-            } else if evt.id == self.id_lock {
-                actions.push(TrayAction::LockApp);
-            } else if evt.id == self.id_quit {
-                actions.push(TrayAction::Quit);
-            }
+        if let Ok(mut q) = self.pending.lock() {
+            std::mem::take(&mut *q)
+        } else {
+            Vec::new()
         }
-        while let Ok(evt) = TrayIconEvent::receiver().try_recv() {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = evt
-            {
-                actions.push(TrayAction::ShowWindow);
-            }
-        }
-        actions
     }
 }
 
