@@ -26,10 +26,10 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::models::{
-    AuthStage, ChatInfoData, ChatKind, ChatMemberInfo, ChatSummary, ContactEntry, CustomFolder,
-    ForumTopicEntry, GhostSettings, MyProfileData, PollData, PollOptionData, ReactionEntry,
-    StoredMessage, TransferProgress, WebPagePreview, is_image_path, is_text_previewable_path,
-    now_unix,
+    ActiveSessionEntry, AuthStage, ChatInfoData, ChatKind, ChatMemberInfo, ChatSummary,
+    ContactEntry, CustomFolder, ForumTopicEntry, GhostSettings, MyProfileData, PollData,
+    PollOptionData, ReactionEntry, StoredMessage, TransferProgress, WebPagePreview,
+    is_image_path, is_text_previewable_path, now_unix,
 };
 use crate::richtext::{entities_from_tl, entities_to_tl, parse_outgoing_markdown};
 use crate::session::FileSession;
@@ -155,6 +155,12 @@ pub enum BackendCommand {
         api_id: i32,
     },
     UpdateProxy(Option<String>),
+    SetSessionCryptoKey(Option<[u8; 32]>),
+    LoadActiveSessions,
+    TerminateSession {
+        hash: i64,
+    },
+    TerminateOtherSessions,
     UpdateGhostSettings(GhostSettings),
     UpdateAutoDownload(bool),
     SignOut,
@@ -193,6 +199,7 @@ pub enum BackendEvent {
         results: Vec<ChatSummary>,
     },
     MyProfileLoaded(MyProfileData),
+    ActiveSessionsLoaded(Vec<ActiveSessionEntry>),
     TransferProgress(TransferProgress),
     TransferFinished {
         chat_id: i64,
@@ -333,6 +340,7 @@ pub fn spawn_telegram_backend(
     let media_cache_dir = data_dir.join("cache").join("media");
     let avatar_cache_dir = data_dir.join("cache").join("avatars");
     let mut proxy_url = initial_proxy;
+    let mut session_crypto_key: Option<[u8; 32]> = None;
 
     let emit = {
         let evt_tx = evt_tx.clone();
@@ -406,6 +414,74 @@ pub fn spawn_telegram_backend(
                             proxy_url = new_proxy;
                         }
 
+                        BackendCommand::SetSessionCryptoKey(new_key) => {
+                            session_crypto_key = new_key;
+                            if let Some(conn) = active.as_ref() {
+                                let _ = conn.session.set_crypto_key(new_key);
+                            }
+                        }
+
+                        BackendCommand::LoadActiveSessions => {
+                            let Some(conn) = active.as_ref() else {
+                                continue;
+                            };
+                            load_and_emit_authorizations(&conn.client, &evt_tx, &repaint_ctx).await;
+                        }
+
+                        BackendCommand::TerminateSession { hash } => {
+                            let Some(conn) = active.as_ref() else {
+                                continue;
+                            };
+                            match conn
+                                .client
+                                .invoke(&tl::functions::account::ResetAuthorization { hash })
+                                .await
+                            {
+                                Ok(_) => {
+                                    emit(BackendEvent::Status("Session terminated.".into()));
+                                    load_and_emit_authorizations(
+                                        &conn.client,
+                                        &evt_tx,
+                                        &repaint_ctx,
+                                    )
+                                    .await;
+                                }
+                                Err(err) => {
+                                    emit(BackendEvent::Error(format!(
+                                        "Failed to terminate session: {err}"
+                                    )));
+                                }
+                            }
+                        }
+
+                        BackendCommand::TerminateOtherSessions => {
+                            let Some(conn) = active.as_ref() else {
+                                continue;
+                            };
+                            match conn
+                                .client
+                                .invoke(&tl::functions::auth::ResetAuthorizations {})
+                                .await
+                            {
+                                Ok(_) => {
+                                    emit(BackendEvent::Status(
+                                        "Terminated all other Telegram sessions.".into(),
+                                    ));
+                                    load_and_emit_authorizations(
+                                        &conn.client,
+                                        &evt_tx,
+                                        &repaint_ctx,
+                                    )
+                                    .await;
+                                }
+                                Err(err) => {
+                                    emit(BackendEvent::Error(format!(
+                                        "Failed to terminate other sessions: {err}"
+                                    )));
+                                }
+                            }
+                        }
+
                         BackendCommand::SwitchAccount {
                             session_path: new_sess_path,
                             store: new_store,
@@ -421,7 +497,10 @@ pub fn spawn_telegram_backend(
                             }
                             emit_stats(&store, &evt_tx, &repaint_ctx);
 
-                            let loaded = FileSession::load_or_create(&session_path);
+                            let loaded = FileSession::load_or_create_with_key(
+                                &session_path,
+                                session_crypto_key,
+                            );
                             if loaded.has_saved_auth() {
                                 conn_gen = conn_gen.wrapping_add(1);
                                 let this_gen = conn_gen;
@@ -532,7 +611,10 @@ pub fn spawn_telegram_backend(
                                 "Generating Telegram QR login code...".into(),
                             )));
 
-                            let session = Arc::new(FileSession::load_or_create(&session_path));
+                            let session = Arc::new(FileSession::load_or_create_with_key(
+                                &session_path,
+                                session_crypto_key,
+                            ));
                             let pool = SenderPool::with_configuration(
                                 Arc::clone(&session),
                                 api_id,
@@ -632,7 +714,10 @@ pub fn spawn_telegram_backend(
                                 "Connecting to Telegram MTProto datacenters...".into(),
                             )));
 
-                            let session = Arc::new(FileSession::load_or_create(&session_path));
+                            let session = Arc::new(FileSession::load_or_create_with_key(
+                                &session_path,
+                                session_crypto_key,
+                            ));
                             let pool = SenderPool::with_configuration(
                                 Arc::clone(&session),
                                 api_id,
@@ -1345,9 +1430,9 @@ pub fn spawn_telegram_backend(
                             match conn.client.get_messages_by_id(peer_ref, &[msg_id]).await {
                                 Ok(mut list) => {
                                     if let Some(Some(msg)) = list.pop() {
-                                        let _ = std::fs::create_dir_all(&dest_dir);
+                                        let _ = crate::crypto::ensure_private_dir(&dest_dir);
                                         let (fname, is_img) = media_filename_hint(&msg, chat.peer_id, msg_id);
-                                        let dest_path = dest_dir.join(&fname);
+                                        let dest_path = dest_dir.join(format!("{}_{}_{fname}", chat.peer_id, msg_id));
                                         let (_, size_hint, _, _) = extract_media_meta(&msg);
                                         let total_hint = size_hint.unwrap_or(0);
                                         if let Some(media) = msg.media() {
@@ -3380,16 +3465,92 @@ fn extract_media_meta(msg: &Message) -> (Option<String>, Option<u64>, bool, bool
     }
 }
 
-fn media_filename_hint(msg: &Message, chat_id: i64, msg_id: i32) -> (String, bool) {
-    let (name_opt, _, is_img, _) = extract_media_meta(msg);
-    let safe_name = name_opt
-        .unwrap_or_else(|| format!("media_{chat_id}_{msg_id}.bin"))
+/// Hardened filename sanitizer blocking path traversal (`.`, `..`), path separators,
+/// control chars, Unicode BiDi/RLO extension spoofing (`U+202E` etc.), and Windows reserved names.
+pub fn sanitize_filename(raw: &str, fallback: &str) -> String {
+    let mut cleaned: String = raw
         .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{061C}'
+                        | '\u{FEFF}'
+                )
+        })
         .map(|c| match c {
             '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
             _ => c,
         })
         .collect();
+
+    cleaned = cleaned.trim().trim_matches('.').trim().to_string();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return fallback.to_string();
+    }
+
+    // Prefix Windows reserved device stems (CON, PRN, AUX, NUL, COM1..9, LPT1..9)
+    let stem_upper = cleaned
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    let is_reserved = matches!(
+        stem_upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_reserved {
+        cleaned = format!("file_{cleaned}");
+    }
+
+    // Clamp long filenames while preserving file extension
+    if cleaned.chars().count() > 160 {
+        let ext = Path::new(&cleaned)
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| e.len() <= 16)
+            .map(|e| format!(".{e}"))
+            .unwrap_or_default();
+        let keep = 150usize.saturating_sub(ext.chars().count());
+        let prefix: String = cleaned.chars().take(keep).collect();
+        cleaned = format!("{prefix}{ext}");
+    }
+
+    cleaned
+}
+
+fn media_filename_hint(msg: &Message, chat_id: i64, msg_id: i32) -> (String, bool) {
+    let (name_opt, _, is_img, _) = extract_media_meta(msg);
+    let fallback = format!("media_{chat_id}_{msg_id}.bin");
+    let safe_name = match name_opt {
+        Some(n) => sanitize_filename(&n, &fallback),
+        None => fallback,
+    };
     (safe_name, is_img)
 }
 
@@ -4005,4 +4166,69 @@ async fn load_and_emit_my_profile(
     }));
     let _ = evt_tx.send(BackendEvent::MyProfileLoaded(profile));
     repaint_ctx.request_repaint();
+}
+
+async fn load_and_emit_authorizations(
+    client: &Client,
+    evt_tx: &mpsc::UnboundedSender<BackendEvent>,
+    repaint_ctx: &egui::Context,
+) {
+    match client
+        .invoke(&tl::functions::account::GetAuthorizations {})
+        .await
+    {
+        Ok(tl::enums::account::Authorizations::Authorizations(auths)) => {
+            let mut entries: Vec<ActiveSessionEntry> = auths
+                .authorizations
+                .into_iter()
+                .map(|a| {
+                    let tl::enums::Authorization::Authorization(item) = a;
+                    ActiveSessionEntry {
+                        hash: item.hash,
+                        current: item.current,
+                        official_app: item.official_app,
+                        device_model: item.device_model,
+                        platform: item.platform,
+                        system_version: item.system_version,
+                        app_name: item.app_name,
+                        app_version: item.app_version,
+                        date_created: item.date_created as i64,
+                        date_active: item.date_active as i64,
+                        ip: item.ip,
+                        country: item.country,
+                        region: item.region,
+                    }
+                })
+                .collect();
+            entries.sort_by(|a, b| b.current.cmp(&a.current).then_with(|| b.date_active.cmp(&a.date_active)));
+            let _ = evt_tx.send(BackendEvent::ActiveSessionsLoaded(entries));
+            repaint_ctx.request_repaint();
+        }
+        Err(err) => {
+            let _ = evt_tx.send(BackendEvent::Error(format!(
+                "Failed to load active sessions: {err}"
+            )));
+            repaint_ctx.request_repaint();
+        }
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn filename_sanitizer_blocks_rlo_traversal_and_reserved_names() {
+        // Unicode Right-to-Left Override (RLO) spoofing attack: "photo_\u{202E}gpj.exe"
+        let spoofed = "photo_\u{202E}gpj.exe";
+        let clean = sanitize_filename(spoofed, "fallback.bin");
+        assert!(!clean.contains('\u{202E}'));
+        assert_eq!(clean, "photo_gpj.exe");
+
+        assert_eq!(sanitize_filename("../../evil.sh", "fb.bin"), "_.._evil.sh");
+        assert_eq!(sanitize_filename("..", "fb.bin"), "fb.bin");
+        assert_eq!(sanitize_filename("...", "fb.bin"), "fb.bin");
+        assert_eq!(sanitize_filename("CON.txt", "fb.bin"), "file_CON.txt");
+        assert_eq!(sanitize_filename("nul", "fb.bin"), "file_nul");
+    }
 }

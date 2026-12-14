@@ -1,4 +1,4 @@
-# OnRustGram (`v1.2.0`) — Windows Edition
+# OnRustGram (`v1.2.1`) — Windows Edition
 
 A clean-room, pure-Rust desktop Telegram client featuring an authentic Telegram / AyuGram Desktop Night Mode UI (`#17212B` / `#0E1621`), direct MTProto networking (`grammers-client`), ACID local message archiving (`redb 5`), Ghost Mode, Anti-Delete Media Vault, Visual Word-Diff Edit History, Multi-Account Switching, SOCKS5 Proxy, Streamer Mode, Local Passcode Encryption (`ChaCha20-Poly1305`), and System Tray integration.
 
@@ -17,7 +17,13 @@ Go to **[GitHub Releases](https://github.com/HanoiClown/OnRustGram/releases/late
 
 ---
 
-## What's New in `v1.2.0`
+## What's New in `v1.2.1` (Security Hardening + Active Sessions)
+- **Active Sessions (Devices) Manager**: View all devices signed into your own Telegram account (`account.getAuthorizations`), check IP/country/app/platform, and terminate suspicious sessions individually or all at once right from **Settings → Active Sessions**.
+- **Always-Encrypted Sessions & Argon2id**: Local Passcode now uses memory-hard **Argon2id** + OS CSPRNG (`getrandom`) salts/nonces + `zeroize` RAM wiping, encrypts SOCKS5 proxy passwords at rest, and keeps `telegram_session.json` **encrypted with ChaCha20-Poly1305 on disk at all times** (never decrypted to disk while running).
+- **Brute-Force Lockout & Auto-Lock Timer**: Progressive cooldown after wrong passcode attempts, configurable inactivity auto-lock (`1m / 5m / 15m / 30m`), and RAM message wipe on lock.
+- **Anti-Spoofing & Safe Link / File Guards**: Strict URL scheme allowlist (`https://`, `http://`, `tg://` only — blocking `file://`, `ms-msdt:`, UNC shares), Unicode BiDi/RLO filename spoof stripping, and safe file-manager reveal (`explorer /select`) instead of executing downloaded `.exe`/`.bat`/`.ps1`/`.lnk`/scripts.
+
+## Highlights from `v1.2.0`
 - **Official Windows `OnRustGram-Setup.exe` Installer**: Modern Inno Setup installer (EN/RU), automatic upgrade handling, clean uninstaller, and static-CRT standalone portable `.exe`.
 - **Smart Multiline Composer (`Shift+Enter` / `Enter`) + `↑` Quick Edit**: Press `Enter` to send, `Shift+Enter` to insert newlines (auto-expanding), and press `↑` in an empty box to immediately edit your last sent message.
 - **Floating Jump-to-Bottom (`↓`) Button**: Appears automatically with unread count badge when scrolled up reading older chat history.

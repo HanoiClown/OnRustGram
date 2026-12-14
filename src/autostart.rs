@@ -6,6 +6,7 @@
 //!   (defaults to `~/.config/autostart/onrustgram.desktop`).
 //! - **macOS**: writes/removes `~/Library/LaunchAgents/org.onrustgram.desktop.plist`.
 
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 use std::path::Path;
 
 #[cfg(any(target_os = "linux", test))]

@@ -273,6 +273,7 @@ pub struct AppConfig {
     pub streamer_mode: bool,
     pub passcode_salt: Option<String>,
     pub passcode_hash: Option<String>,
+    pub auto_lock_minutes: u32,
     pub ad_filter_enabled: bool,
     pub ad_filter_patterns: Vec<String>,
     pub active_account_id: String,
@@ -304,6 +305,7 @@ impl Default for AppConfig {
             streamer_mode: false,
             passcode_salt: None,
             passcode_hash: None,
+            auto_lock_minutes: 0,
             ad_filter_enabled: false,
             ad_filter_patterns: vec![
                 r"(?i)(#ad\b|#реклама|erid:|1win\b)".to_string(),
@@ -768,6 +770,23 @@ pub fn date_day_key(ts: i64) -> i64 {
         .single()
         .unwrap_or_else(Local::now);
     dt.date_naive().num_days_from_ce() as i64
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActiveSessionEntry {
+    pub hash: i64,
+    pub current: bool,
+    pub official_app: bool,
+    pub device_model: String,
+    pub platform: String,
+    pub system_version: String,
+    pub app_name: String,
+    pub app_version: String,
+    pub date_created: i64,
+    pub date_active: i64,
+    pub ip: String,
+    pub country: String,
+    pub region: String,
 }
 
 pub fn initials_for(title: &str) -> String {

@@ -393,6 +393,25 @@ pub fn extract_code_blocks(text: &str, entities: &[TextEntity]) -> Vec<CodeBlock
     blocks
 }
 
+/// Validates and sanitizes an external URL before passing it to the OS browser.
+/// Strictly allows ONLY `https://`, `http://`, and `tg://` schemes — rejecting dangerous OS
+/// handlers (`file://`, `ms-msdt:`, `search-ms:`, `javascript:`, UNC `\\server\share`, etc.).
+pub fn sanitize_external_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 {
+        return None;
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("tg://") {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
 /// Extract all clickable URLs (explicit `Url` / `TextUrl` or auto-detected `http(s)://`).
 pub fn extract_urls(text: &str, entities: &[TextEntity]) -> Vec<(String, String)> {
     let mut urls: Vec<(String, String)> = Vec::new();
@@ -405,15 +424,18 @@ pub fn extract_urls(text: &str, entities: &[TextEntity]) -> Vec<(String, String)
         }
         match e.kind {
             TextEntityKind::Url => {
-                let u = text[e.start..e.end].to_string();
-                if seen.insert(u.clone()) {
-                    urls.push((u.clone(), u));
+                if let Some(safe) = sanitize_external_url(&text[e.start..e.end]) {
+                    if seen.insert(safe.clone()) {
+                        urls.push((safe.clone(), safe));
+                    }
                 }
             }
             TextEntityKind::TextUrl { url } => {
                 let label = text[e.start..e.end].to_string();
-                if seen.insert(url.clone()) {
-                    urls.push((label, url));
+                if let Some(safe) = sanitize_external_url(&url) {
+                    if seen.insert(safe.clone()) {
+                        urls.push((label, safe));
+                    }
                 }
             }
             _ => {}
@@ -740,5 +762,22 @@ mod tests {
         assert!(segs.contains(&DiffSegment::Removed("old".into())));
         assert!(segs.contains(&DiffSegment::Added("new".into())));
         assert!(segs.contains(&DiffSegment::Added("lobby".into())));
+    }
+
+    #[test]
+    fn external_url_sanitizer_blocks_dangerous_schemes() {
+        assert_eq!(
+            sanitize_external_url("https://github.com/HanoiClown/OnRustGram"),
+            Some("https://github.com/HanoiClown/OnRustGram".into())
+        );
+        assert_eq!(
+            sanitize_external_url("tg://resolve?domain=durov"),
+            Some("tg://resolve?domain=durov".into())
+        );
+        assert_eq!(sanitize_external_url("file:///C:/Windows/System32/calc.exe"), None);
+        assert_eq!(sanitize_external_url("ms-msdt:/id PCWDiagnostic"), None);
+        assert_eq!(sanitize_external_url("javascript:alert(1)"), None);
+        assert_eq!(sanitize_external_url(r"\\attacker.local\share\payload.exe"), None);
+        assert_eq!(sanitize_external_url("https://evil.com/\nnewline"), None);
     }
 }

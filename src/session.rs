@@ -2,13 +2,18 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, RwLock};
 
 use grammers_session::types::{
     ChannelState, DcOption, PeerId, PeerInfo, UpdateState, UpdatesState,
 };
 use grammers_session::{BoxFuture, Session, SessionData};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
+
+use crate::crypto::{
+    decrypt_bytes, encrypt_bytes, is_encrypted_blob, write_private_file,
+};
 
 #[derive(Debug, Serialize, Deserialize)]
 struct PersistedSession {
@@ -61,27 +66,75 @@ impl fmt::Display for FileSessionError {
 
 impl std::error::Error for FileSessionError {}
 
-/// Pure-Rust persistent Telegram MTProto session backed by atomic JSON file writes.
-/// Stores datacenter options, permanent auth keys, cached peers, and update state
-/// with zero C/SQLite build dependencies.
+/// Pure-Rust persistent Telegram MTProto session backed by atomic 0600 file writes.
+/// When a local passcode key is configured, the session is decrypted strictly in RAM on load
+/// and re-encrypted with ChaCha20-Poly1305 on every save — never leaving plaintext auth keys on disk.
 pub struct FileSession {
     path: PathBuf,
     data: Mutex<SessionData>,
+    crypto_key: RwLock<Option<[u8; 32]>>,
+}
+
+impl Drop for FileSession {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.crypto_key.write() {
+            if let Some(ref mut k) = *guard {
+                k.zeroize();
+            }
+            *guard = None;
+        }
+    }
 }
 
 impl FileSession {
     pub fn load_or_create(path: impl AsRef<Path>) -> Self {
+        Self::load_or_create_with_key(path, None)
+    }
+
+    pub fn load_or_create_with_key(path: impl AsRef<Path>, key: Option<[u8; 32]>) -> Self {
         let path = path.as_ref().to_path_buf();
         let data = fs::read(&path)
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<PersistedSession>(&bytes).ok())
-            .map(PersistedSession::into_session_data)
+            .and_then(|raw| {
+                let mut plain = if is_encrypted_blob(&raw) {
+                    let k = key.as_ref()?;
+                    decrypt_bytes(&raw, k).ok()?
+                } else {
+                    raw
+                };
+                let parsed = serde_json::from_slice::<PersistedSession>(&plain)
+                    .ok()
+                    .map(PersistedSession::into_session_data);
+                plain.zeroize();
+                parsed
+            })
             .unwrap_or_default();
 
         Self {
             path,
             data: Mutex::new(data),
+            crypto_key: RwLock::new(key),
         }
+    }
+
+    /// Updates the in-memory session encryption key and immediately re-persists the session file
+    /// (encrypted when `Some(key)`, or plaintext when passcode is disabled).
+    pub fn set_crypto_key(&self, key: Option<[u8; 32]>) -> Result<(), FileSessionError> {
+        {
+            let mut guard = self
+                .crypto_key
+                .write()
+                .map_err(|_| FileSessionError::Poisoned)?;
+            if let Some(ref mut old) = *guard {
+                old.zeroize();
+            }
+            *guard = key;
+        }
+        let data = self.lock()?;
+        if self.path.is_file() || data.dc_options.values().any(|d| d.auth_key.is_some()) {
+            self.persist(&data)?;
+        }
+        Ok(())
     }
 
     pub fn has_saved_auth(&self) -> bool {
@@ -114,16 +167,29 @@ impl FileSession {
     }
 
     fn persist(&self, data: &SessionData) -> Result<(), FileSessionError> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).map_err(|e| FileSessionError::Io(e.to_string()))?;
-        }
         let payload = PersistedSession::from_session_data(data);
-        let bytes =
+        let mut bytes =
             serde_json::to_vec(&payload).map_err(|e| FileSessionError::Io(e.to_string()))?;
-        let tmp = self.path.with_extension("json.tmp");
-        fs::write(&tmp, bytes).map_err(|e| FileSessionError::Io(e.to_string()))?;
-        fs::rename(&tmp, &self.path).map_err(|e| FileSessionError::Io(e.to_string()))?;
-        Ok(())
+
+        let key_opt = self
+            .crypto_key
+            .read()
+            .map_err(|_| FileSessionError::Poisoned)?
+            .to_owned();
+
+        let write_res = if let Some(mut key) = key_opt {
+            let enc_res = encrypt_bytes(&bytes, &key);
+            key.zeroize();
+            bytes.zeroize();
+            let enc = enc_res.map_err(|e| FileSessionError::Io(e.to_string()))?;
+            write_private_file(&self.path, &enc)
+        } else {
+            let r = write_private_file(&self.path, &bytes);
+            bytes.zeroize();
+            r
+        };
+
+        write_res.map_err(|e| FileSessionError::Io(e.to_string()))
     }
 }
 

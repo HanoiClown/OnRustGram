@@ -24,9 +24,15 @@ impl ArchiveStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).context("failed to create archive directory")?;
+            crate::crypto::ensure_private_dir(parent)
+                .context("failed to create archive directory")?;
         }
         let db = Database::create(path).context("failed to open redb archive database")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
 
         // Ensure all tables exist up front so read transactions never fail with TableDoesNotExist.
         let write_txn = db.begin_write()?;

@@ -7,11 +7,13 @@ use egui::{
 };
 use regex::Regex;
 use tokio::sync::mpsc;
+use zeroize::Zeroize;
 
 use crate::autostart;
 use crate::crypto::{
-    decrypt_file_in_place, derive_key, encrypt_file_in_place, generate_salt,
-    hash_passcode_verifier, verify_passcode,
+    decrypt_file_in_place, decrypt_secret_string, derive_key, derive_key_for_verifier,
+    encrypt_file_in_place, encrypt_secret_string, generate_salt, hash_passcode_verifier,
+    verify_passcode,
 };
 use crate::demo::{
     demo_calls, demo_chat_info, demo_contacts, demo_forum_topics, seed_demo_sandbox,
@@ -21,15 +23,15 @@ use crate::icons::{
     Icon, icon_button, paint_call_arrow, paint_icon, paint_qr_code, telegram_switch,
 };
 use crate::models::{
-    AccountSlot, AppConfig, AuthStage, CallLogEntry, ChatFolderTab, ChatInfoData, ChatKind,
-    ChatSummary, ContactEntry, CustomFolder, ForumTopicEntry, MyProfileData, StoredMessage,
-    TransferProgress, date_day_key, dc_location_label, format_date_divider, format_file_size,
-    format_time_full, format_time_hms, format_time_short, initials_for, is_image_path,
-    is_text_previewable_path, now_unix,
+    AccountSlot, ActiveSessionEntry, AppConfig, AuthStage, CallLogEntry, ChatFolderTab,
+    ChatInfoData, ChatKind, ChatSummary, ContactEntry, CustomFolder, ForumTopicEntry,
+    MyProfileData, StoredMessage, TransferProgress, date_day_key, dc_location_label,
+    format_date_divider, format_file_size, format_time_full, format_time_hms, format_time_short,
+    initials_for, is_image_path, is_text_previewable_path, now_unix,
 };
 use crate::richtext::{
     build_diff_layout_job, build_rich_layout_job, extract_code_blocks, extract_urls,
-    parse_outgoing_markdown,
+    parse_outgoing_markdown, sanitize_external_url,
 };
 use crate::session::FileSession;
 use crate::storage::ArchiveStore;
@@ -48,6 +50,7 @@ enum SettingsPage {
     AdFilters,
     Proxy,
     Passcode,
+    ActiveSessions,
     Language,
     Notifications,
     ChatSettings,
@@ -291,6 +294,12 @@ pub struct OnRustGramApp {
     global_search_in_flight: bool,
     pending_scale_percent: u32,
     tray_hint_shown: bool,
+
+    // v1.2.1: Security hardening & Active Sessions manager
+    active_sessions: Vec<ActiveSessionEntry>,
+    failed_unlock_attempts: u32,
+    unlock_locked_until: f64,
+    last_activity_unix: f64,
 }
 
 impl OnRustGramApp {
@@ -348,9 +357,11 @@ impl OnRustGramApp {
         }
 
         let mut messages_by_chat = HashMap::new();
-        for c in &chats {
-            if let Ok(msgs) = store.get_messages(c.peer_id) {
-                messages_by_chat.insert(c.peer_id, msgs);
+        if !app_locked {
+            for c in &chats {
+                if let Ok(msgs) = store.get_messages(c.peer_id) {
+                    messages_by_chat.insert(c.peer_id, msgs);
+                }
             }
         }
         let (stats_total, stats_deleted, stats_edited) = store.stats().unwrap_or((0, 0, 0));
@@ -485,6 +496,10 @@ impl OnRustGramApp {
             global_search_in_flight: false,
             pending_scale_percent,
             tray_hint_shown: false,
+            active_sessions: Vec::new(),
+            failed_unlock_attempts: 0,
+            unlock_locked_until: 0.0,
+            last_activity_unix: now_unix() as f64,
         }
     }
 
@@ -569,7 +584,7 @@ impl OnRustGramApp {
                             slot.label = user_name.clone();
                             slot.username = username.clone();
                             slot.user_id = user_id;
-                            let _ = self.root_store.save_config(&self.config);
+                            self.save_config_secure();
                         }
                     } else if matches!(
                         stage,
@@ -657,6 +672,9 @@ impl OnRustGramApp {
                     }
                     self.my_profile = profile;
                 }
+                BackendEvent::ActiveSessionsLoaded(sessions) => {
+                    self.active_sessions = sessions;
+                }
                 BackendEvent::TransferProgress(tp) => {
                     self.active_transfers.insert((tp.chat_id, tp.msg_id), tp);
                 }
@@ -698,6 +716,37 @@ impl OnRustGramApp {
         }
     }
 
+    fn save_config_secure(&self) {
+        let mut cfg = self.config.clone();
+        if let Some(key) = self.active_crypto_key.as_ref() {
+            if !cfg.proxy.password.is_empty() {
+                if let Ok(enc) = encrypt_secret_string(&cfg.proxy.password, key) {
+                    cfg.proxy.password = enc;
+                }
+            }
+        }
+        let _ = self.root_store.save_config(&cfg);
+    }
+
+    fn open_url_safe(&mut self, ctx: &egui::Context, raw_url: &str) {
+        if let Some(safe) = sanitize_external_url(raw_url) {
+            ctx.open_url(egui::OpenUrl::new_tab(safe));
+        } else {
+            let tr = strings(self.config.language);
+            self.show_toast(tr.security_blocked_url, true);
+        }
+    }
+
+    fn open_file_safe(&mut self, path: &std::path::Path) {
+        if !path.is_dir() && is_dangerous_executable_path(path) {
+            reveal_path_in_os(path);
+            let tr = strings(self.config.language);
+            self.show_toast(tr.security_blocked_exec, true);
+        } else {
+            open_path_in_os(path);
+        }
+    }
+
     fn persist_config(&mut self, ctx: &egui::Context) {
         apply_theme(ctx, self.config.night_mode);
         let zoom = if self.config.default_scale {
@@ -706,7 +755,7 @@ impl OnRustGramApp {
             (self.config.scale_percent as f32 / 100.0).clamp(0.75, 1.5)
         };
         ctx.set_zoom_factor(zoom);
-        let _ = self.root_store.save_config(&self.config);
+        self.save_config_secure();
         let _ = self
             .cmd_tx
             .send(BackendCommand::UpdateGhostSettings(self.config.ghost.clone()));
@@ -743,7 +792,7 @@ impl OnRustGramApp {
             return;
         };
         self.config.active_account_id = slot.id.clone();
-        let _ = self.root_store.save_config(&self.config);
+        self.save_config_secure();
 
         let new_store = if slot.db_file == "onrustgram_archive.redb" {
             self.root_store.clone()
@@ -752,9 +801,6 @@ impl OnRustGramApp {
                 .unwrap_or_else(|_| self.root_store.clone())
         };
         let session_path = self.data_dir.join(&slot.session_file);
-        if let Some(key) = self.active_crypto_key.as_ref() {
-            let _ = decrypt_file_in_place(&session_path, key);
-        }
 
         self.store = new_store.clone();
         self.selected_chat_id = None;
@@ -794,7 +840,7 @@ impl OnRustGramApp {
             db_file: format!("archives/{id}.redb"),
         };
         self.config.accounts.push(slot);
-        let _ = self.root_store.save_config(&self.config);
+        self.save_config_secure();
         self.switch_to_account(&id);
         self.open_auth_modal();
     }
@@ -805,12 +851,20 @@ impl OnRustGramApp {
             self.toast = Some(("Set a local passcode first to lock OnRustGram.".into(), false));
             return;
         }
-        if let Some(key) = self.active_crypto_key.as_ref() {
+        self.save_config_secure();
+        if let Some(mut key) = self.active_crypto_key.take() {
             for acc in &self.config.accounts {
                 let p = self.data_dir.join(&acc.session_file);
-                let _ = encrypt_file_in_place(&p, key);
+                let _ = encrypt_file_in_place(&p, &key);
             }
+            key.zeroize();
         }
+        let _ = self.cmd_tx.send(BackendCommand::SetSessionCryptoKey(None));
+        let _ = self.cmd_tx.send(BackendCommand::Disconnect);
+        self.messages_by_chat.clear();
+        self.composer_text.clear();
+        self.active_sessions.clear();
+        self.selected_chat_id = None;
         self.app_locked = true;
         self.unlock_input.clear();
         self.unlock_error = None;
@@ -819,6 +873,16 @@ impl OnRustGramApp {
     }
 
     fn attempt_unlock(&mut self) {
+        let now_f = now_unix() as f64;
+        if now_f < self.unlock_locked_until {
+            let rem = (self.unlock_locked_until - now_f).ceil() as u64;
+            self.unlock_error = Some(format!(
+                "Too many wrong attempts. Please wait {rem}s."
+            ));
+            self.unlock_input.clear();
+            return;
+        }
+
         let (Some(salt), Some(hash)) = (
             self.config.passcode_salt.as_deref(),
             self.config.passcode_hash.as_deref(),
@@ -826,23 +890,44 @@ impl OnRustGramApp {
             self.app_locked = false;
             return;
         };
-        let entered = self.unlock_input.trim().to_string();
-        if verify_passcode(&entered, salt, hash) {
-            let key = derive_key(&entered, salt);
+        let mut entered = self.unlock_input.trim().to_string();
+        let ok = verify_passcode(&entered, salt, hash);
+        if ok {
+            let key = derive_key_for_verifier(&entered, salt, Some(hash));
+            entered.zeroize();
+            self.failed_unlock_attempts = 0;
+            self.unlock_locked_until = 0.0;
+            self.last_activity_unix = now_f;
+
+            // Decrypt saved proxy password in RAM if encrypted at rest
+            if let Ok(pw) = decrypt_secret_string(&self.config.proxy.password, &key) {
+                self.config.proxy.password = pw;
+            }
+            let _ = self
+                .cmd_tx
+                .send(BackendCommand::UpdateProxy(self.config.proxy.to_socks5_url()));
+
+            // Keep all session files encrypted on disk; FileSession decrypts strictly in RAM!
             for acc in &self.config.accounts {
                 let p = self.data_dir.join(&acc.session_file);
-                let _ = decrypt_file_in_place(&p, &key);
+                let _ = encrypt_file_in_place(&p, &key);
             }
+            let _ = self
+                .cmd_tx
+                .send(BackendCommand::SetSessionCryptoKey(Some(key)));
             self.active_crypto_key = Some(key);
             self.app_locked = false;
             self.unlock_input.clear();
             self.unlock_error = None;
 
-            // Restore active session if encrypted at startup
+            // Reload local chat messages into RAM now that user unlocked
+            self.refresh_local_state();
+
+            // Restore active session strictly in memory using the active key
             let active_slot = self.config.active_account();
             let sess_path = self.data_dir.join(&active_slot.session_file);
             if matches!(self.auth_stage, AuthStage::DemoMode | AuthStage::Disconnected) {
-                if FileSession::load_or_create(&sess_path).has_saved_auth() {
+                if FileSession::load_or_create_with_key(&sess_path, Some(key)).has_saved_auth() {
                     let (api_id, api_hash, _) = self.config.resolved_api_credentials();
                     let _ = self.cmd_tx.send(BackendCommand::Connect {
                         api_id,
@@ -850,7 +935,7 @@ impl OnRustGramApp {
                         phone: self.config.phone.clone(),
                     });
                     self.auth_stage =
-                        AuthStage::Connecting("Unlocked! Restoring Telegram session...".into());
+                        AuthStage::Connecting("Unlocked! Restoring encrypted Telegram session...".into());
                 } else if self.chats.is_empty() {
                     if let Ok(seeded) = seed_demo_sandbox(&self.store) {
                         self.chats = seeded;
@@ -859,7 +944,24 @@ impl OnRustGramApp {
                 }
             }
         } else {
-            self.unlock_error = Some("Incorrect passcode. Try again.".into());
+            entered.zeroize();
+            self.failed_unlock_attempts = self.failed_unlock_attempts.saturating_add(1);
+            let cooldown = match self.failed_unlock_attempts {
+                0..=2 => 0.0,
+                3..=4 => 5.0,
+                5..=6 => 15.0,
+                7..=9 => 30.0,
+                _ => 60.0,
+            };
+            if cooldown > 0.0 {
+                self.unlock_locked_until = now_f + cooldown;
+                self.unlock_error = Some(format!(
+                    "Incorrect passcode. Locked for {}s.",
+                    cooldown as u64
+                ));
+            } else {
+                self.unlock_error = Some("Incorrect passcode. Try again.".into());
+            }
             self.unlock_input.clear();
         }
     }
@@ -871,26 +973,37 @@ impl OnRustGramApp {
         self.config.passcode_salt = Some(salt);
         self.config.passcode_hash = Some(hash);
         self.active_crypto_key = Some(key);
-        let _ = self.root_store.save_config(&self.config);
-        self.toast = Some((
-            "Local passcode enabled with ChaCha20-Poly1305 session encryption!".into(),
+        self.last_activity_unix = now_unix() as f64;
+        // Immediately encrypt all account sessions on disk and keep FileSession encrypted at rest!
+        for acc in &self.config.accounts {
+            let p = self.data_dir.join(&acc.session_file);
+            let _ = encrypt_file_in_place(&p, &key);
+        }
+        let _ = self
+            .cmd_tx
+            .send(BackendCommand::SetSessionCryptoKey(Some(key)));
+        self.save_config_secure();
+        self.show_toast(
+            "Local passcode enabled (Argon2id + always-encrypted ChaCha20-Poly1305 sessions).",
             false,
-        ));
+        );
     }
 
     fn clear_passcode(&mut self) {
-        if let Some(key) = self.active_crypto_key.as_ref() {
+        let _ = self.cmd_tx.send(BackendCommand::SetSessionCryptoKey(None));
+        if let Some(mut key) = self.active_crypto_key.take() {
             for acc in &self.config.accounts {
                 let p = self.data_dir.join(&acc.session_file);
-                let _ = decrypt_file_in_place(&p, key);
+                let _ = decrypt_file_in_place(&p, &key);
             }
+            key.zeroize();
         }
         self.config.passcode_salt = None;
         self.config.passcode_hash = None;
-        self.active_crypto_key = None;
+        self.config.auto_lock_minutes = 0;
         self.app_locked = false;
-        let _ = self.root_store.save_config(&self.config);
-        self.toast = Some(("Local passcode removed.".into(), false));
+        self.save_config_secure();
+        self.show_toast("Local passcode removed.", false);
     }
 
     fn select_chat(&mut self, chat: ChatSummary) {
@@ -3496,10 +3609,10 @@ impl OnRustGramApp {
                     self.lightbox_image = Some((p, cap));
                 }
                 if let Some(p) = info_open_file {
-                    open_path_in_os(std::path::Path::new(&p));
+                    self.open_file_safe(std::path::Path::new(&p));
                 }
                 if let Some(u) = info_open_url {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(u));
+                    self.open_url_safe(ui.ctx(), &u);
                 }
 
                 // Handle Drag & Drop files onto the active chat window
@@ -5550,7 +5663,7 @@ impl OnRustGramApp {
                     self.load_older_messages(active_chat.clone());
                 }
                 if let Some(url) = pending_open_url {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                    self.open_url_safe(ui.ctx(), &url);
                 }
                 if let Some((mid, orig_text)) = pending_edit {
                     self.reply_to_msg = None;
@@ -5572,7 +5685,7 @@ impl OnRustGramApp {
                     });
                 }
                 if let Some(path_str) = pending_open_path {
-                    open_path_in_os(std::path::Path::new(&path_str));
+                    self.open_file_safe(std::path::Path::new(&path_str));
                 }
                 if let Some((img_path, caption)) = pending_lightbox {
                     self.lightbox_zoom = 1.0;
@@ -5980,7 +6093,7 @@ impl OnRustGramApp {
                                         .add(
                                             egui::Button::new(
                                                 RichText::new(format!(
-                                                    "Version 1.2.0 {} – {}",
+                                                    "Version 1.2.1 {} – {}",
                                                     std::env::consts::ARCH,
                                                     tr.about
                                                 ))
@@ -6098,6 +6211,7 @@ impl OnRustGramApp {
                                         SettingsPage::AdFilters => tr.ad_spam_filter,
                                         SettingsPage::Proxy => tr.proxy_settings,
                                         SettingsPage::Passcode => tr.passcode_lock,
+                                        SettingsPage::ActiveSessions => tr.active_sessions,
                                         SettingsPage::Language => tr.language_title,
                                         SettingsPage::Notifications => tr.notifications,
                                         SettingsPage::ChatSettings => tr.chat_settings,
@@ -6446,6 +6560,27 @@ impl OnRustGramApp {
                                         {
                                             self.active_modal =
                                                 ActiveModal::Settings(SettingsPage::Passcode);
+                                        }
+                                        if matches_sq(tr.active_sessions)
+                                            && modal_menu_row(
+                                                ui,
+                                                modal_w,
+                                                Icon::ShieldStar,
+                                                tr.active_sessions,
+                                                Some(&self.active_sessions.len().to_string()),
+                                                pal.icon_muted,
+                                                pal,
+                                            )
+                                            .clicked()
+                                        {
+                                            if matches!(self.auth_stage, AuthStage::Authorized { .. })
+                                            {
+                                                let _ = self
+                                                    .cmd_tx
+                                                    .send(BackendCommand::LoadActiveSessions);
+                                            }
+                                            self.active_modal =
+                                                ActiveModal::Settings(SettingsPage::ActiveSessions);
                                         }
                                         if matches_sq(tr.speakers_camera)
                                             && modal_menu_row(
@@ -7275,7 +7410,7 @@ impl OnRustGramApp {
                                                 ui.add(
                                                     egui::Label::new(
                                                         RichText::new(
-                                                            "Protect OnRustGram with a local passcode. When locked (Ctrl+L or on restart), your Telegram session keys are encrypted on disk with ChaCha20-Poly1305.",
+                                                            "Protect OnRustGram with a local passcode (Argon2id + ChaCha20-Poly1305). Your Telegram session stays encrypted on disk at all times, never in plaintext.",
                                                         )
                                                         .size(12.2)
                                                         .color(pal.text_secondary),
@@ -7285,12 +7420,39 @@ impl OnRustGramApp {
                                                 ui.add_space(10.0);
                                                 if self.config.has_passcode() {
                                                     ui.label(
-                                                        RichText::new("🔒 Passcode lock is ACTIVE")
+                                                        RichText::new("🔒 Passcode lock is ACTIVE (Argon2id)")
                                                             .size(13.0)
                                                             .strong()
                                                             .color(Color32::from_rgb(90, 210, 128)),
                                                     );
                                                     ui.add_space(8.0);
+                                                    ui.label(
+                                                        RichText::new(tr.auto_lock_label)
+                                                            .size(12.0)
+                                                            .color(pal.text_secondary),
+                                                    );
+                                                    ui.add_space(4.0);
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        for (mins, lbl) in [
+                                                            (0u32, tr.off_label),
+                                                            (1, "1m"),
+                                                            (5, "5m"),
+                                                            (15, "15m"),
+                                                            (30, "30m"),
+                                                        ] {
+                                                            let active =
+                                                                self.config.auto_lock_minutes == mins;
+                                                            if ui
+                                                                .selectable_label(active, lbl)
+                                                                .clicked()
+                                                                && !active
+                                                            {
+                                                                self.config.auto_lock_minutes = mins;
+                                                                config_changed = true;
+                                                            }
+                                                        }
+                                                    });
+                                                    ui.add_space(10.0);
                                                     ui.horizontal(|ui| {
                                                         if ui.button("Lock Now (Ctrl+L)").clicked()
                                                         {
@@ -7362,6 +7524,187 @@ impl OnRustGramApp {
                                                             self.passcode_confirm_input.clear();
                                                             self.set_new_passcode(&p1);
                                                         }
+                                                    }
+                                                }
+                                            });
+                                    }
+
+                                    SettingsPage::ActiveSessions => {
+                                        Frame::new()
+                                            .inner_margin(Margin::symmetric(18, 12))
+                                            .show(ui, |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(tr.active_sessions_hint)
+                                                            .size(12.0)
+                                                            .color(pal.text_secondary),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                                ui.add_space(8.0);
+                                                ui.horizontal(|ui| {
+                                                    if ui.button("↻ Refresh").clicked()
+                                                        && matches!(
+                                                            self.auth_stage,
+                                                            AuthStage::Authorized { .. }
+                                                        )
+                                                    {
+                                                        let _ = self
+                                                            .cmd_tx
+                                                            .send(BackendCommand::LoadActiveSessions);
+                                                    }
+                                                    if self.active_sessions.len() > 1
+                                                        && ui
+                                                            .button(
+                                                                RichText::new(
+                                                                    tr.terminate_all_other,
+                                                                )
+                                                                .color(Color32::from_rgb(
+                                                                    239, 91, 91,
+                                                                )),
+                                                            )
+                                                            .clicked()
+                                                    {
+                                                        let _ = self.cmd_tx.send(
+                                                            BackendCommand::TerminateOtherSessions,
+                                                        );
+                                                    }
+                                                });
+                                                ui.add_space(10.0);
+                                                if !matches!(
+                                                    self.auth_stage,
+                                                    AuthStage::Authorized { .. }
+                                                ) {
+                                                    ui.label(
+                                                        RichText::new(
+                                                            "Sign in to Telegram to view your active devices.",
+                                                        )
+                                                        .size(12.5)
+                                                        .color(pal.text_secondary),
+                                                    );
+                                                } else if self.active_sessions.is_empty() {
+                                                    ui.label(
+                                                        RichText::new("Loading active sessions...")
+                                                            .size(12.5)
+                                                            .color(pal.text_secondary),
+                                                    );
+                                                } else {
+                                                    let mut terminate_hash: Option<i64> = None;
+                                                    for sess in &self.active_sessions {
+                                                        Frame::new()
+                                                            .fill(pal.search_fill)
+                                                            .corner_radius(CornerRadius::same(8))
+                                                            .inner_margin(Margin::symmetric(12, 8))
+                                                            .show(ui, |ui| {
+                                                                ui.set_width(modal_w - 60.0);
+                                                                ui.horizontal(|ui| {
+                                                                    ui.vertical(|ui| {
+                                                                        ui.spacing_mut()
+                                                                            .item_spacing
+                                                                            .y = 2.0;
+                                                                        ui.horizontal(|ui| {
+                                                                            ui.label(
+                                                                                RichText::new(
+                                                                                    &sess.device_model,
+                                                                                )
+                                                                                .size(13.0)
+                                                                                .strong()
+                                                                                .color(
+                                                                                    pal.text_primary,
+                                                                                ),
+                                                                            );
+                                                                            if sess.current {
+                                                                                ui.label(
+                                                                                    RichText::new(
+                                                                                        format!(
+                                                                                            "· {}",
+                                                                                            tr.current_session_badge
+                                                                                        ),
+                                                                                    )
+                                                                                    .size(11.0)
+                                                                                    .color(
+                                                                                        Color32::from_rgb(
+                                                                                            90, 210, 128,
+                                                                                        ),
+                                                                                    ),
+                                                                                );
+                                                                            }
+                                                                        });
+                                                                        ui.label(
+                                                                            RichText::new(format!(
+                                                                                "{} {} · {} {}",
+                                                                                sess.app_name,
+                                                                                sess.app_version,
+                                                                                sess.platform,
+                                                                                sess.system_version
+                                                                            ))
+                                                                            .size(11.5)
+                                                                            .color(
+                                                                                pal.text_secondary,
+                                                                            ),
+                                                                        );
+                                                                        let loc = if sess
+                                                                            .region
+                                                                            .is_empty()
+                                                                        {
+                                                                            sess.country.clone()
+                                                                        } else {
+                                                                            format!(
+                                                                                "{}, {}",
+                                                                                sess.region,
+                                                                                sess.country
+                                                                            )
+                                                                        };
+                                                                        ui.label(
+                                                                            RichText::new(format!(
+                                                                                "{} · {} · {}",
+                                                                                sess.ip,
+                                                                                loc,
+                                                                                format_time_full(
+                                                                                    sess.date_active
+                                                                                )
+                                                                            ))
+                                                                            .size(11.0)
+                                                                            .color(pal.accent),
+                                                                        );
+                                                                    });
+                                                                    if !sess.current {
+                                                                        ui.with_layout(
+                                                                            Layout::right_to_left(
+                                                                                Align::Center,
+                                                                            ),
+                                                                            |ui| {
+                                                                                if ui
+                                                                                    .small_button(
+                                                                                        RichText::new(
+                                                                                            tr.terminate_session,
+                                                                                        )
+                                                                                        .color(
+                                                                                            Color32::from_rgb(
+                                                                                                239,
+                                                                                                91,
+                                                                                                91,
+                                                                                            ),
+                                                                                        ),
+                                                                                    )
+                                                                                    .clicked()
+                                                                                {
+                                                                                    terminate_hash =
+                                                                                        Some(sess.hash);
+                                                                                }
+                                                                            },
+                                                                        );
+                                                                    }
+                                                                });
+                                                            });
+                                                        ui.add_space(6.0);
+                                                    }
+                                                    if let Some(h) = terminate_hash {
+                                                        let _ = self.cmd_tx.send(
+                                                            BackendCommand::TerminateSession {
+                                                                hash: h,
+                                                            },
+                                                        );
                                                     }
                                                 }
                                             });
@@ -7595,7 +7938,7 @@ impl OnRustGramApp {
                                             .show(ui, |ui| {
                                                 ui.label(
                                                     RichText::new(format!(
-                                                        "OnRustGram v1.2.0 ({} / {})",
+                                                        "OnRustGram v1.2.1 ({} / {})",
                                                         std::env::consts::OS,
                                                         std::env::consts::ARCH
                                                     ))
@@ -9012,7 +9355,7 @@ impl OnRustGramApp {
                                         )
                                         .clicked()
                                     {
-                                        let _ = self.root_store.save_config(&self.config);
+                                        self.save_config_secure();
                                         self.start_qr_login();
                                     }
                                 });
@@ -9830,7 +10173,7 @@ impl OnRustGramApp {
                                 }
                             }
                             if ui.small_button("Open External").clicked() {
-                                open_path_in_os(std::path::Path::new(&path_str));
+                                self.open_file_safe(std::path::Path::new(&path_str));
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if icon_button(
@@ -9945,7 +10288,7 @@ impl OnRustGramApp {
                                 }
                             }
                             if ui.small_button("Open External").clicked() {
-                                open_path_in_os(std::path::Path::new(&fpath));
+                                self.open_file_safe(std::path::Path::new(&fpath));
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if icon_button(
@@ -10248,7 +10591,7 @@ impl OnRustGramApp {
     }
 
     fn quit_cleanly(&self) {
-        let _ = self.root_store.save_config(&self.config);
+        self.save_config_secure();
         if let Some(key) = self.active_crypto_key.as_ref() {
             for acc in &self.config.accounts {
                 let p = self.data_dir.join(&acc.session_file);
@@ -10404,14 +10747,7 @@ impl eframe::App for OnRustGramApp {
                         self.lock_app_now();
                     }
                     TrayAction::Quit => {
-                        let _ = self.root_store.save_config(&self.config);
-                        if let Some(key) = self.active_crypto_key.as_ref() {
-                            for acc in &self.config.accounts {
-                                let p = self.data_dir.join(&acc.session_file);
-                                let _ = encrypt_file_in_place(&p, key);
-                            }
-                        }
-                        std::process::exit(0);
+                        self.quit_cleanly();
                     }
                 }
             }
@@ -10436,6 +10772,26 @@ impl eframe::App for OnRustGramApp {
         let ctx_top = ui.ctx().clone();
         self.handle_borderless_resize(&ctx_top);
         self.render_custom_titlebar(ui);
+
+        // Auto-lock inactivity check when passcode & auto_lock_minutes are enabled
+        if !self.app_locked && self.config.has_passcode() && self.config.auto_lock_minutes > 0 {
+            let now_f = now_unix() as f64;
+            let had_input = ui.ctx().input(|i| {
+                i.pointer.any_pressed()
+                    || i.pointer.delta().length_sq() > 0.5
+                    || !i.events.is_empty()
+            });
+            if had_input {
+                self.last_activity_unix = now_f;
+            } else if now_f - self.last_activity_unix
+                >= (self.config.auto_lock_minutes as f64) * 60.0
+            {
+                self.lock_app_now();
+            } else {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs(5));
+            }
+        }
 
         // Local Passcode Lock Screen — blocks entire UI until unlocked
         if self.app_locked {
@@ -10624,6 +10980,81 @@ impl eframe::App for OnRustGramApp {
     }
 }
 
+/// Returns true if a file extension represents an executable, script, shortcut, or installer
+/// that must NEVER be auto-executed directly from a chat click.
+pub fn is_dangerous_executable_path(path: &std::path::Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "exe"
+            | "bat"
+            | "cmd"
+            | "com"
+            | "scr"
+            | "pif"
+            | "msi"
+            | "msp"
+            | "mst"
+            | "vbs"
+            | "vbe"
+            | "js"
+            | "jse"
+            | "wsf"
+            | "wsh"
+            | "ps1"
+            | "psm1"
+            | "psd1"
+            | "hta"
+            | "lnk"
+            | "url"
+            | "reg"
+            | "dll"
+            | "cpl"
+            | "jar"
+            | "jnlp"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "csh"
+            | "command"
+            | "app"
+            | "dmg"
+            | "pkg"
+            | "deb"
+            | "rpm"
+            | "appimage"
+            | "desktop"
+            | "run"
+            | "elf"
+            | "bin"
+    )
+}
+
+/// Safely reveals a file in the OS file manager without executing it.
+fn reveal_path_in_os(path: &std::path::Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer")
+            .arg(format!("/select,{}", path.display()))
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(parent) = path.parent() {
+            let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
+        }
+    }
+}
+
 fn open_path_in_os(path: &std::path::Path) {
     #[cfg(target_os = "windows")]
     {
@@ -10636,6 +11067,23 @@ fn open_path_in_os(path: &std::path::Path) {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
+#[cfg(test)]
+mod ui_security_tests {
+    use super::*;
+
+    #[test]
+    fn dangerous_executable_guard_flags_scripts_and_allows_media() {
+        assert!(is_dangerous_executable_path(std::path::Path::new("invoice.pdf.exe")));
+        assert!(is_dangerous_executable_path(std::path::Path::new("payload.ps1")));
+        assert!(is_dangerous_executable_path(std::path::Path::new("run.sh")));
+        assert!(is_dangerous_executable_path(std::path::Path::new("Fake.LNK")));
+        assert!(is_dangerous_executable_path(std::path::Path::new("installer.dmg")));
+        assert!(!is_dangerous_executable_path(std::path::Path::new("photo.jpg")));
+        assert!(!is_dangerous_executable_path(std::path::Path::new("notes.txt")));
+        assert!(!is_dangerous_executable_path(std::path::Path::new("document.pdf")));
     }
 }
 
