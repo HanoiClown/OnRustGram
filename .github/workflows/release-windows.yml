@@ -1,0 +1,83 @@
+name: Build & Release Windows (Setup.exe + Portable)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.2.0)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Windows x64 (OnRustGram-Setup.exe + Portable)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --verbose
+
+      - name: Build release binary (static CRT)
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release
+
+      - name: Verify Inno Setup & build OnRustGram-Setup.exe
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y
+          }
+          $ver = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}".TrimStart("v") } else { "1.2.0" }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          & $iscc "/DMyAppVersion=$ver" "installer\windows\onrustgram.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item "target\release\OnRustGram.exe" "dist\OnRustGram-Portable-x64.exe" -Force
+          Get-FileHash "dist\OnRustGram-Setup.exe", "dist\OnRustGram-Portable-x64.exe" -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
+            Set-Content -Path "dist\SHA256SUMS.txt" -Encoding ascii
+          Get-ChildItem dist | Select-Object Name, Length
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: OnRustGram-Windows-x64
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "OnRustGram ${{ github.ref_name }} (Windows)"
+          generate_release_notes: true
+          body: |
+            ## OnRustGram ${{ github.ref_name }} for Windows (x64)
+
+            ### Downloads
+            - **`OnRustGram-Setup.exe`** — Recommended installer (English & Russian wizard, zero admin/UAC needed, Start Menu & Desktop shortcuts, optional Windows autostart, clean uninstaller).
+            - **`OnRustGram-Portable-x64.exe`** — Standalone single-file executable (download & run anywhere, no install required).
+
+            ### Other Platforms
+            - **Linux (`.deb` + `.tar.gz` + install script)**: https://github.com/HanoiClown/OnRustGram-Linux/releases
+            - **macOS (Apple Silicon & Intel `.dmg`)**: https://github.com/HanoiClown/OnRustGram-macOS/releases
+
+            > **Note on Windows SmartScreen**: Because this open-source GPLv3 release is self-published without a paid Authenticode certificate, Windows Defender SmartScreen may show *"Windows protected your PC"*. Click **More info → Run anyway** (or verify `SHA256SUMS.txt` / compile from source).
+          files: |
+            dist/OnRustGram-Setup.exe
+            dist/OnRustGram-Portable-x64.exe
+            dist/SHA256SUMS.txt

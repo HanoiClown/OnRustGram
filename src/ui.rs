@@ -2,12 +2,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use egui::{
-    Align, Align2, Area, Color32, CornerRadius, FontId, Frame, Id, Key, Layout, Margin, Order,
-    Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2, pos2,
+    Align, Align2, Area, Color32, CornerRadius, FontId, Frame, Id, Key, Layout, Margin, Modifiers,
+    Order, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2, pos2,
 };
 use regex::Regex;
 use tokio::sync::mpsc;
 
+use crate::autostart;
 use crate::crypto::{
     decrypt_file_in_place, derive_key, encrypt_file_in_place, generate_salt,
     hash_passcode_verifier, verify_passcode,
@@ -35,7 +36,9 @@ use crate::storage::ArchiveStore;
 use crate::telegram::{
     BackendCommand, BackendEvent, spawn_telegram_backend, toggle_local_reaction,
 };
-use crate::tray::{TrayAction, TrayController, send_desktop_notification};
+use crate::tray::{
+    TrayAction, TrayController, send_desktop_notification, spawn_wake_watcher,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsPage {
@@ -170,6 +173,8 @@ pub struct OnRustGramApp {
     cmd_tx: mpsc::UnboundedSender<BackendCommand>,
     evt_rx: mpsc::UnboundedReceiver<BackendEvent>,
     tray: Option<TrayController>,
+    tray_initialized: bool,
+    scroll_to_bottom_now: bool,
 
     auth_stage: AuthStage,
 
@@ -367,7 +372,11 @@ impl OnRustGramApp {
         };
         cc.egui_ctx.set_zoom_factor(init_zoom);
         let pending_scale_percent = config.scale_percent;
-        let tray = TrayController::try_new(cc.egui_ctx.clone(), data_dir.clone());
+        spawn_wake_watcher(cc.egui_ctx.clone(), data_dir.clone());
+        #[cfg(target_os = "macos")]
+        let (tray, tray_initialized) = (None, false);
+        #[cfg(not(target_os = "macos"))]
+        let (tray, tray_initialized) = (TrayController::try_new(cc.egui_ctx.clone()), true);
 
         Self {
             _runtime: runtime,
@@ -378,6 +387,8 @@ impl OnRustGramApp {
             cmd_tx,
             evt_rx,
             tray,
+            tray_initialized,
+            scroll_to_bottom_now: false,
             auth_stage,
             drawer_open: false,
             drawer_accounts_expanded: true,
@@ -3745,12 +3756,60 @@ impl OnRustGramApp {
                                 tr.message_placeholder
                             };
                             let input_w = (ui.available_width() - 72.0).max(120.0);
-                            let resp = ui.add(
-                                TextEdit::singleline(&mut self.composer_text)
-                                    .frame(Frame::NONE)
-                                    .hint_text(RichText::new(hint).color(pal.text_secondary))
-                                    .desired_width(input_w),
-                            );
+                            let composer_id = Id::unique("tg_composer_input");
+                            let composer_focused = ui.ctx().memory(|m| m.has_focus(composer_id));
+                            let mut enter_to_send = false;
+                            let mut up_quick_edit = false;
+                            if composer_focused {
+                                ui.ctx().input_mut(|i| {
+                                    if i.consume_key(Modifiers::NONE, Key::Enter) {
+                                        enter_to_send = true;
+                                    }
+                                    if self.composer_text.is_empty()
+                                        && self.editing_msg.is_none()
+                                        && i.consume_key(Modifiers::NONE, Key::ArrowUp)
+                                    {
+                                        up_quick_edit = true;
+                                    }
+                                });
+                            }
+                            if up_quick_edit {
+                                if let Some(last_out) = self
+                                    .messages_by_chat
+                                    .get(&active_chat.peer_id)
+                                    .and_then(|ms| {
+                                        ms.iter().rev().find(|m| {
+                                            m.is_outgoing
+                                                && !m.is_deleted
+                                                && !m.text.trim().is_empty()
+                                        })
+                                    })
+                                    .cloned()
+                                {
+                                    self.reply_to_msg = None;
+                                    self.editing_msg = Some((
+                                        last_out.msg_id,
+                                        truncate_str(&last_out.text, 44),
+                                    ));
+                                    self.composer_text = last_out.text;
+                                }
+                            }
+                            let resp = ScrollArea::vertical()
+                                .id_salt("tg_composer_scroll")
+                                .max_height(112.0)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        TextEdit::multiline(&mut self.composer_text)
+                                            .id(composer_id)
+                                            .desired_rows(1)
+                                            .frame(Frame::NONE)
+                                            .hint_text(
+                                                RichText::new(hint).color(pal.text_secondary),
+                                            )
+                                            .desired_width(input_w),
+                                    )
+                                })
+                                .inner;
                             if resp.changed() && self.editing_msg.is_none() {
                                 let draft_opt = if self.composer_text.trim().is_empty() {
                                     None
@@ -3766,8 +3825,6 @@ impl OnRustGramApp {
                                     c.draft_text = draft_opt;
                                 }
                             }
-                            let enter =
-                                resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                             if icon_button(
                                 ui,
                                 Icon::Emoji,
@@ -3785,7 +3842,7 @@ impl OnRustGramApp {
                             }
                             if icon_button(ui, Icon::Send, 30.0, pal.accent, pal.text_primary)
                                 .clicked()
-                                || enter
+                                || enter_to_send
                             {
                                 self.send_current_message();
                             }
@@ -5370,6 +5427,12 @@ impl OnRustGramApp {
                                     }
                                     ui.add_space(if self.config.compact_bubbles { 3.0 } else { 5.0 });
                                 }
+                                if self.scroll_to_bottom_now {
+                                    let (end_r, _) =
+                                        ui.allocate_exact_size(Vec2::new(1.0, 2.0), Sense::hover());
+                                    ui.scroll_to_rect(end_r, Some(Align::BOTTOM));
+                                    self.scroll_to_bottom_now = false;
+                                }
                             });
 
                         // Auto-trigger scroll-up history pagination when user scrolls to the very top
@@ -5380,6 +5443,68 @@ impl OnRustGramApp {
                             && !self.exhausted_older_chats.contains(&active_chat.peer_id)
                         {
                             pending_load_older = true;
+                        }
+
+                        // Floating "Jump to Bottom" (↓) circular button when scrolled up in chat
+                        let dist_from_bottom = (scroll_out.content_size.y
+                            - (scroll_out.state.clamped_offset().y + scroll_out.inner_rect.height()))
+                        .max(0.0);
+                        if dist_from_bottom > 140.0 && !hovering_files {
+                            let btn_center = pos2(
+                                canvas_rect.right() - 28.0,
+                                canvas_rect.bottom() - 28.0,
+                            );
+                            let btn_rect = Rect::from_center_size(btn_center, Vec2::splat(38.0));
+                            let btn_resp = ui
+                                .interact(
+                                    btn_rect,
+                                    Id::unique(("tg_jump_bottom", active_chat.peer_id)),
+                                    Sense::click(),
+                                )
+                                .on_hover_text(tr.scroll_to_bottom);
+                            let fill = if btn_resp.hovered() {
+                                pal.hover_row
+                            } else {
+                                pal.sidebar_bg
+                            };
+                            ui.painter().circle(
+                                btn_center,
+                                19.0,
+                                fill,
+                                Stroke::new(1.0, pal.hairline),
+                            );
+                            paint_icon(
+                                ui.painter(),
+                                btn_rect.shrink(9.0),
+                                Icon::ChevronDown,
+                                if btn_resp.hovered() {
+                                    pal.text_primary
+                                } else {
+                                    pal.icon_muted
+                                },
+                            );
+                            if active_chat.unread_count > 0 {
+                                let badge_pos = pos2(btn_center.x, btn_rect.top() - 2.0);
+                                let badge_txt = active_chat.unread_count.to_string();
+                                let bw = (badge_txt.len() as f32 * 6.5 + 10.0).max(18.0);
+                                let b_rect =
+                                    Rect::from_center_size(badge_pos, Vec2::new(bw, 16.0));
+                                ui.painter().rect_filled(
+                                    b_rect,
+                                    CornerRadius::same(8),
+                                    pal.switch_on,
+                                );
+                                ui.painter().text(
+                                    badge_pos,
+                                    Align2::CENTER_CENTER,
+                                    badge_txt,
+                                    FontId::proportional(10.0),
+                                    Color32::WHITE,
+                                );
+                            }
+                            if btn_resp.clicked() {
+                                self.scroll_to_bottom_now = true;
+                            }
                         }
 
                         // Drag & Drop visual overlay when hovering files over the chat
@@ -5855,7 +5980,8 @@ impl OnRustGramApp {
                                         .add(
                                             egui::Button::new(
                                                 RichText::new(format!(
-                                                    "Version 1.1.0 x64 – {}",
+                                                    "Version 1.2.0 {} – {}",
+                                                    std::env::consts::ARCH,
                                                     tr.about
                                                 ))
                                                 .size(11.5)
@@ -7331,6 +7457,38 @@ impl OnRustGramApp {
                                             &mut self.config.minimize_to_tray,
                                             pal,
                                         );
+                                        if drawer_toggle_item(
+                                            ui,
+                                            modal_w,
+                                            Icon::Star,
+                                            tr.launch_on_startup,
+                                            &mut self.config.launch_on_startup,
+                                            pal,
+                                        ) {
+                                            match autostart::set_autostart(
+                                                self.config.launch_on_startup,
+                                            ) {
+                                                Ok(()) => {
+                                                    config_changed = true;
+                                                    self.show_toast(
+                                                        if self.config.launch_on_startup {
+                                                            "Autostart enabled."
+                                                        } else {
+                                                            "Autostart disabled."
+                                                        },
+                                                        false,
+                                                    );
+                                                }
+                                                Err(err) => {
+                                                    self.config.launch_on_startup =
+                                                        !self.config.launch_on_startup;
+                                                    self.show_toast(
+                                                        format!("Autostart error: {err}"),
+                                                        true,
+                                                    );
+                                                }
+                                            }
+                                        }
                                         config_changed |= drawer_toggle_item(
                                             ui,
                                             modal_w,
@@ -7436,34 +7594,89 @@ impl OnRustGramApp {
                                             .inner_margin(Margin::symmetric(22, 16))
                                             .show(ui, |ui| {
                                                 ui.label(
-                                                    RichText::new("OnRustGram v1.1.0")
-                                                        .size(16.0)
-                                                        .strong()
-                                                        .color(pal.text_primary),
+                                                    RichText::new(format!(
+                                                        "OnRustGram v1.2.0 ({} / {})",
+                                                        std::env::consts::OS,
+                                                        std::env::consts::ARCH
+                                                    ))
+                                                    .size(16.0)
+                                                    .strong()
+                                                    .color(pal.text_primary),
                                                 );
                                                 ui.add_space(6.0);
                                                 ui.label(
                                                     RichText::new(
-                                                        "Pure-Rust desktop Telegram client built with grammers (MTProto), redb (ACID archive), rfd (native file picker), image (inline photos), and egui/eframe.",
+                                                        "Pure-Rust cross-platform desktop Telegram client built with grammers (MTProto), redb (ACID archive), rfd, image, and egui/eframe.",
                                                     )
-                                                    .size(13.0)
+                                                    .size(12.8)
                                                     .color(pal.text_secondary),
                                                 );
-                                                ui.add_space(10.0);
+                                                ui.add_space(8.0);
                                                 ui.label(
                                                     RichText::new(
                                                         "License: GNU General Public License v3.0 (GPL-3.0-or-later).",
                                                     )
-                                                    .size(12.5)
+                                                    .size(12.2)
                                                     .color(pal.accent),
                                                 );
                                                 ui.add_space(8.0);
-                                                ui.hyperlink_to(
-                                                    RichText::new("GitHub: HanoiClown/OnRustGram ↗")
-                                                        .size(12.5)
-                                                        .color(pal.accent),
-                                                    "https://github.com/HanoiClown/OnRustGram",
+                                                ui.horizontal(|ui| {
+                                                    ui.hyperlink_to(
+                                                        RichText::new("GitHub ↗")
+                                                            .size(12.5)
+                                                            .color(pal.accent),
+                                                        "https://github.com/HanoiClown/OnRustGram",
+                                                    );
+                                                    ui.label(
+                                                        RichText::new("·")
+                                                            .color(pal.text_secondary),
+                                                    );
+                                                    ui.hyperlink_to(
+                                                        RichText::new("Releases ↗")
+                                                            .size(12.5)
+                                                            .color(pal.accent),
+                                                        "https://github.com/HanoiClown/OnRustGram/releases",
+                                                    );
+                                                });
+                                                ui.add_space(12.0);
+                                                ui.label(
+                                                    RichText::new(tr.shortcuts_title)
+                                                        .size(13.0)
+                                                        .strong()
+                                                        .color(pal.text_primary),
                                                 );
+                                                ui.add_space(4.0);
+                                                let mod_k = if cfg!(target_os = "macos") {
+                                                    "Cmd"
+                                                } else {
+                                                    "Ctrl"
+                                                };
+                                                let shortcuts = [
+                                                    (format!("{mod_k}+K / F"), "Search chats & @username"),
+                                                    ("Enter / Shift+Enter".into(), "Send / New line"),
+                                                    ("↑ (empty box)".into(), "Edit last sent message"),
+                                                    ("Alt+↑ / Alt+↓".into(), "Switch chats"),
+                                                    (format!("{mod_k}+1..5"), "Switch folder tabs"),
+                                                    (format!("{mod_k}+V"), "Paste clipboard image"),
+                                                    (format!("{mod_k}+Shift+S"), "Toggle Streamer Mode"),
+                                                    (format!("{mod_k}+L"), "Lock app with passcode"),
+                                                    (format!("{mod_k}+W / Q"), "Hide to tray / Quit"),
+                                                ];
+                                                for (k, desc) in shortcuts {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            RichText::new(k)
+                                                                .monospace()
+                                                                .size(11.5)
+                                                                .color(pal.accent),
+                                                        );
+                                                        ui.label(
+                                                            RichText::new(desc)
+                                                                .size(11.5)
+                                                                .color(pal.text_secondary),
+                                                        );
+                                                    });
+                                                }
                                             });
                                     }
                                 }
@@ -9803,6 +10016,82 @@ impl OnRustGramApp {
             )
             .show(ui, |ui| {
                 let bar_rect = ui.max_rect();
+
+                #[cfg(target_os = "macos")]
+                {
+                    let controls_w = 72.0;
+                    let drag_rect = Rect::from_min_max(
+                        pos2((bar_rect.left() + controls_w).min(bar_rect.right()), bar_rect.top()),
+                        bar_rect.max,
+                    );
+                    let drag_resp = ui.interact(
+                        drag_rect,
+                        Id::unique("tg_titlebar_drag"),
+                        Sense::click_and_drag(),
+                    );
+                    if drag_resp.double_clicked() {
+                        ui.ctx()
+                            .send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+                    } else if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+
+                    // Native macOS traffic-light buttons on the left (Close, Minimize, Zoom)
+                    let cy = bar_rect.center().y;
+                    let dots = [
+                        (bar_rect.left() + 18.0, Color32::from_rgb(255, 95, 86), "tg_mac_close", 0),
+                        (bar_rect.left() + 38.0, Color32::from_rgb(255, 189, 46), "tg_mac_min", 1),
+                        (bar_rect.left() + 58.0, Color32::from_rgb(39, 201, 63), "tg_mac_max", 2),
+                    ];
+                    for (cx, col, id_str, kind) in dots {
+                        let r = Rect::from_center_size(pos2(cx, cy), Vec2::splat(14.0));
+                        let resp = ui.interact(r, Id::unique(id_str), Sense::click());
+                        ui.painter().circle_filled(
+                            pos2(cx, cy),
+                            if resp.hovered() { 6.5 } else { 5.8 },
+                            col,
+                        );
+                        if resp.clicked() {
+                            match kind {
+                                0 => self.handle_close_action(ui.ctx()),
+                                1 => ui
+                                    .ctx()
+                                    .send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+                                _ => ui
+                                    .ctx()
+                                    .send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max)),
+                            }
+                        }
+                    }
+
+                    let mut left_x = bar_rect.left() + controls_w + 8.0;
+                    if self.config.streamer_mode {
+                        let g = ui.painter().layout_no_wrap(
+                            "STREAMER MODE".to_string(),
+                            FontId::proportional(10.0),
+                            Color32::from_rgb(245, 185, 66),
+                        );
+                        let w = g.size().x;
+                        ui.painter().galley(
+                            pos2(left_x, cy - g.size().y * 0.5),
+                            g,
+                            Color32::WHITE,
+                        );
+                        left_x += w + 12.0;
+                    }
+                    if self.config.proxy.enabled {
+                        ui.painter().text(
+                            pos2(left_x, cy),
+                            Align2::LEFT_CENTER,
+                            "SOCKS5",
+                            FontId::proportional(10.0),
+                            pal.accent,
+                        );
+                    }
+                }
+
+                #[cfg(not(target_os = "macos"))]
+                {
                 let btn_w = 42.0;
                 let controls_w = btn_w * 3.0;
                 let drag_rect = Rect::from_min_max(
@@ -9849,7 +10138,7 @@ impl OnRustGramApp {
                     );
                 }
 
-                // Right-side crisp Telegram / Windows chrome buttons: —  □  ×
+                // Right-side crisp Telegram / Windows / Linux chrome buttons: —  □  ×
                 let min_rect = Rect::from_min_size(
                     pos2(bar_rect.right() - btn_w * 3.0, bar_rect.top()),
                     Vec2::new(btn_w, bar_rect.height()),
@@ -9937,6 +10226,7 @@ impl OnRustGramApp {
                 if close_resp.clicked() {
                     self.handle_close_action(ui.ctx());
                 }
+                }
             });
     }
 
@@ -9945,20 +10235,47 @@ impl OnRustGramApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             if !self.tray_hint_shown && self.config.notifications_enabled {
                 self.tray_hint_shown = true;
-                send_desktop_notification(
-                    "OnRustGram".into(),
-                    "Running in Windows System Tray. Click the tray icon to reopen.".into(),
-                );
+                let tray_body = if cfg!(target_os = "macos") {
+                    "Running in the macOS menu bar. Click the icon to reopen."
+                } else {
+                    "Running in the system tray. Click the tray icon to reopen."
+                };
+                send_desktop_notification("OnRustGram".into(), tray_body.into());
             }
         } else {
-            if let Some(key) = self.active_crypto_key.as_ref() {
-                for acc in &self.config.accounts {
-                    let p = self.data_dir.join(&acc.session_file);
-                    let _ = encrypt_file_in_place(&p, key);
-                }
-            }
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.quit_cleanly();
         }
+    }
+
+    fn quit_cleanly(&self) {
+        let _ = self.root_store.save_config(&self.config);
+        if let Some(key) = self.active_crypto_key.as_ref() {
+            for acc in &self.config.accounts {
+                let p = self.data_dir.join(&acc.session_file);
+                let _ = encrypt_file_in_place(&p, key);
+            }
+        }
+        std::process::exit(0);
+    }
+
+    fn step_chat_selection(&mut self, delta: isize) {
+        let list: Vec<ChatSummary> = self
+            .chats
+            .iter()
+            .filter(|c| c.is_archived() == self.viewing_archive)
+            .cloned()
+            .collect();
+        if list.is_empty() {
+            return;
+        }
+        let next_idx = match self
+            .selected_chat_id
+            .and_then(|sel| list.iter().position(|c| c.peer_id == sel))
+        {
+            Some(i) => (i as isize + delta).clamp(0, list.len() as isize - 1) as usize,
+            None => 0,
+        };
+        self.select_chat(list[next_idx].clone());
     }
 
     fn handle_borderless_resize(&self, ctx: &egui::Context) {
@@ -10062,6 +10379,10 @@ impl OnRustGramApp {
 
 impl eframe::App for OnRustGramApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        if !self.tray_initialized {
+            self.tray_initialized = true;
+            self.tray = TrayController::try_new(ui.ctx().clone());
+        }
         self.drain_backend_events();
 
         // Poll Windows System Tray menu & click actions
@@ -10199,14 +10520,52 @@ impl eframe::App for OnRustGramApp {
             return;
         }
 
-        // Global Telegram Desktop keyboard shortcuts (Ctrl+K/F search, Ctrl+V paste, Ctrl+Shift+S Streamer Mode, Ctrl+L Lock, Esc)
-        let (ctrl_k, ctrl_v, ctrl_shift_s, ctrl_l, esc) = ui.ctx().input(|i| {
-            let ck = i.modifiers.command && (i.key_pressed(Key::K) || i.key_pressed(Key::F));
-            let cv = i.modifiers.command && i.key_pressed(Key::V);
-            let css = i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::S);
-            let cl = i.modifiers.command && i.key_pressed(Key::L);
-            (ck, cv, css, cl, i.key_pressed(Key::Escape))
-        });
+        // Global Telegram Desktop keyboard shortcuts
+        let (ctrl_k, ctrl_v, ctrl_shift_s, ctrl_l, ctrl_w, ctrl_q, alt_up, alt_down, tab_key, esc) =
+            ui.ctx().input(|i| {
+                let ck = i.modifiers.command && (i.key_pressed(Key::K) || i.key_pressed(Key::F));
+                let cv = i.modifiers.command && i.key_pressed(Key::V);
+                let css = i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::S);
+                let cl = i.modifiers.command && i.key_pressed(Key::L);
+                let cw = i.modifiers.command && i.key_pressed(Key::W);
+                let cq = i.modifiers.command && i.key_pressed(Key::Q);
+                let au = i.modifiers.alt && i.key_pressed(Key::ArrowUp);
+                let ad = i.modifiers.alt && i.key_pressed(Key::ArrowDown);
+                let tk = if i.modifiers.command {
+                    if i.key_pressed(Key::Num1) {
+                        Some(ChatFolderTab::All)
+                    } else if i.key_pressed(Key::Num2) {
+                        Some(ChatFolderTab::Unread)
+                    } else if i.key_pressed(Key::Num3) {
+                        Some(ChatFolderTab::Direct)
+                    } else if i.key_pressed(Key::Num4) {
+                        Some(ChatFolderTab::Groups)
+                    } else if i.key_pressed(Key::Num5) {
+                        Some(ChatFolderTab::Channels)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                (ck, cv, css, cl, cw, cq, au, ad, tk, i.key_pressed(Key::Escape))
+            });
+        if ctrl_q {
+            self.quit_cleanly();
+        }
+        if ctrl_w {
+            self.handle_close_action(ui.ctx());
+        }
+        if let Some(tab) = tab_key {
+            self.active_folder_tab = tab;
+            self.viewing_archive = false;
+        }
+        if alt_up && self.active_modal == ActiveModal::None {
+            self.step_chat_selection(-1);
+        }
+        if alt_down && self.active_modal == ActiveModal::None {
+            self.step_chat_selection(1);
+        }
         if ctrl_shift_s {
             self.config.streamer_mode = !self.config.streamer_mode;
             let ctx_c = ui.ctx().clone();
@@ -10270,7 +10629,11 @@ fn open_path_in_os(path: &std::path::Path) {
     {
         let _ = std::process::Command::new("explorer").arg(path).spawn();
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(path).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         let _ = std::process::Command::new("xdg-open").arg(path).spawn();
     }

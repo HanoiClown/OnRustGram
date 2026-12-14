@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app_icon;
+mod autostart;
 mod crypto;
 mod demo;
 mod i18n;

@@ -131,6 +131,9 @@ pub struct Strings {
     pub enable_notifications: &'static str,
     pub notification_sounds: &'static str,
     pub minimize_to_tray: &'static str,
+    pub launch_on_startup: &'static str,
+    pub scroll_to_bottom: &'static str,
+    pub shortcuts_title: &'static str,
     pub mute_archived: &'static str,
     pub show_seconds: &'static str,
     pub compact_bubbles: &'static str,
@@ -264,7 +267,14 @@ pub fn strings(lang: UiLanguage) -> Strings {
             open_data_folder: "Open Local Data Folder",
             enable_notifications: "Enable desktop notifications",
             notification_sounds: "Play notification sounds",
-            minimize_to_tray: "Close to Windows System Tray",
+            minimize_to_tray: if cfg!(target_os = "macos") {
+                "Close to Menu Bar"
+            } else {
+                "Close to System Tray"
+            },
+            launch_on_startup: "Launch OnRustGram on system startup",
+            scroll_to_bottom: "Jump to latest messages",
+            shortcuts_title: "Keyboard Shortcuts",
             mute_archived: "Mute notifications for archived chats",
             show_seconds: "Show seconds in timestamps (HH:MM:SS)",
             compact_bubbles: "Compact message bubbles",
@@ -395,7 +405,14 @@ pub fn strings(lang: UiLanguage) -> Strings {
             open_data_folder: "Открыть папку данных",
             enable_notifications: "Включить уведомления на рабочем столе",
             notification_sounds: "Звук уведомлений",
-            minimize_to_tray: "Сворачивать в трей Windows при закрытии",
+            minimize_to_tray: if cfg!(target_os = "macos") {
+                "Сворачивать в строку меню при закрытии"
+            } else {
+                "Сворачивать в системный трей при закрытии"
+            },
+            launch_on_startup: "Запускать OnRustGram при старте системы",
+            scroll_to_bottom: "Перейти к последним сообщениям",
+            shortcuts_title: "Горячие клавиши",
             mute_archived: "Отключить уведомления из архива",
             show_seconds: "Показывать секунды во времени (ЧЧ:ММ:СС)",
             compact_bubbles: "Компактные сообщения",
